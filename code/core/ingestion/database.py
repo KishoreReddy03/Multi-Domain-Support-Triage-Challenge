@@ -12,7 +12,7 @@ import time
 class IngestionDB:
     def __init__(self, db_name="support_corpus.db"):
         # Resolve the db path relative to the repository root directory
-        base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
         # Save DB in the 'data' directory
         db_dir = os.path.join(base_dir, "data")
         os.makedirs(db_dir, exist_ok=True)
@@ -24,7 +24,7 @@ class IngestionDB:
         return sqlite3.connect(self.db_path, timeout=30.0)
 
     def _init_db(self):
-        """Initializes tables for documents and persistent semantic caching."""
+        """Initializes tables for documents, chunks, and persistent semantic caching."""
         with self._get_connection() as conn:
             cursor = conn.cursor()
             
@@ -37,6 +37,17 @@ class IngestionDB:
                     company TEXT NOT NULL,
                     last_modified TEXT,
                     file_hash TEXT NOT NULL
+                )
+            """)
+
+            # Chunks table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS chunks (
+                    chunk_id TEXT PRIMARY KEY,
+                    doc_path TEXT NOT NULL,
+                    text TEXT NOT NULL,
+                    vector TEXT NOT NULL,
+                    FOREIGN KEY(doc_path) REFERENCES documents(path) ON DELETE CASCADE
                 )
             """)
             
@@ -105,6 +116,76 @@ class IngestionDB:
                     "file_hash": row[5]
                 })
             return documents
+
+    def upsert_chunk(self, chunk_id, doc_path, text, vector_dict):
+        """Register or update a document chunk record with its TF-IDF vector."""
+        vec_str = json.dumps(vector_dict)
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO chunks (chunk_id, doc_path, text, vector)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(chunk_id) DO UPDATE SET
+                    doc_path = excluded.doc_path,
+                    text = excluded.text,
+                    vector = excluded.vector
+            """, (chunk_id, doc_path, text, vec_str))
+            conn.commit()
+
+    def delete_chunks_by_document(self, doc_path):
+        """Remove all chunks associated with a specific document."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM chunks WHERE doc_path = ?", (doc_path,))
+            conn.commit()
+
+    def get_chunks_for_document(self, doc_path):
+        """Retrieve all chunk records associated with a specific document."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT chunk_id, doc_path, text, vector FROM chunks WHERE doc_path = ?", (doc_path,))
+            rows = cursor.fetchall()
+            chunks = []
+            for row in rows:
+                chunks.append({
+                    "chunk_id": row[0],
+                    "doc_path": row[1],
+                    "text": row[2],
+                    "vector": json.loads(row[3])
+                })
+            return chunks
+
+    def get_all_chunks(self, company=None):
+        """Retrieve all chunk records, optionally filtered by company via joining documents table."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            if company:
+                cursor.execute("""
+                    SELECT c.chunk_id, c.doc_path, c.text, c.vector, d.title, d.company, d.last_modified
+                    FROM chunks c
+                    JOIN documents d ON c.doc_path = d.path
+                    WHERE d.company = ?
+                """, (company,))
+            else:
+                cursor.execute("""
+                    SELECT c.chunk_id, c.doc_path, c.text, c.vector, d.title, d.company, d.last_modified
+                    FROM chunks c
+                    JOIN documents d ON c.doc_path = d.path
+                """)
+            
+            rows = cursor.fetchall()
+            chunks = []
+            for row in rows:
+                chunks.append({
+                    "chunk_id": row[0],
+                    "doc_path": row[1],
+                    "text": row[2],
+                    "vector": json.loads(row[3]),
+                    "title": row[4],
+                    "company": row[5],
+                    "last_modified": row[6]
+                })
+            return chunks
 
     def set_cache(self, key_hash, json_val, ttl_seconds=86400):
         """Set a JSON value in the cache table with a given TTL."""

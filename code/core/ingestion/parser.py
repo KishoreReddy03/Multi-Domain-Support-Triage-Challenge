@@ -42,11 +42,13 @@ class MarkdownDocParser:
         Parses a markdown support file.
         Returns a dict: {path, title, content, tokens, frontmatter}
         """
-        if not os.path.exists(file_path):
-            raise FileNotFoundError(f"File not found: {file_path}")
+        # Handle Windows long paths (>260 chars) by prepending UNC prefix
+        path_to_open = file_path
+        if os.name == 'nt' and not path_to_open.startswith('\\\\?\\'):
+            path_to_open = '\\\\?\\' + os.path.abspath(path_to_open)
 
         try:
-            with open(file_path, "r", encoding="utf-8") as f:
+            with open(path_to_open, "r", encoding="utf-8") as f:
                 content = f.read()
         except Exception as e:
             raise IOError(f"Failed to read file {file_path}: {e}")

@@ -15,6 +15,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from ingestion.database import IngestionDB
 from ingestion.parser import MarkdownDocParser
+from ingestion.chunker import chunker
+from ingestion.embedder import embedder
 
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -25,7 +27,7 @@ def compute_md5(text):
 
 class IncrementalSyncEngine:
     def __init__(self, data_dir=None, db_name="support_corpus.db"):
-        base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
         self.data_dir = data_dir or os.path.join(base_dir, "data")
         self.db = IngestionDB(db_name)
 
@@ -55,6 +57,22 @@ class IncrementalSyncEngine:
 
                 disk_paths[rel_path] = abs_path
 
+        # Fit the TF-IDF Embedder on all files to build the vocab and IDF metrics
+        logger.info("Extracting corpus vocabulary and training sparse unit vectorizer...")
+        all_texts = []
+        for abs_path in disk_paths.values():
+            try:
+                path_to_open = abs_path
+                if os.name == 'nt' and not path_to_open.startswith('\\\\?\\'):
+                    path_to_open = '\\\\?\\' + os.path.abspath(path_to_open)
+                with open(path_to_open, "r", encoding="utf-8") as f:
+                    all_texts.append(f.read())
+            except Exception:
+                pass
+        
+        embedder.fit(all_texts)
+        logger.info(f"Embedder trained on {len(all_texts)} files. Vocabulary: {len(embedder.vocab)} terms.")
+
         # Gather currently indexed files in SQLite
         db_docs = self.db.get_all_documents()
         db_paths = {doc["path"]: doc["file_hash"] for doc in db_docs}
@@ -66,44 +84,63 @@ class IncrementalSyncEngine:
         # Step 1: Process new or modified files on disk
         for rel_path, abs_path in disk_paths.items():
             try:
+                # Handle Windows long paths (>260 chars) by prepending UNC prefix
+                path_to_open = abs_path
+                if os.name == 'nt' and not path_to_open.startswith('\\\\?\\'):
+                    path_to_open = '\\\\?\\' + os.path.abspath(path_to_open)
+                
                 # Read content and calculate hash
-                with open(abs_path, "r", encoding="utf-8") as f:
+                with open(path_to_open, "r", encoding="utf-8") as f:
                     text = f.read()
                 
                 disk_hash = compute_md5(text)
+                needs_update = False
                 
                 # Check if document needs update (missing or hash mismatch)
                 if rel_path not in db_paths:
-                    # New document
-                    doc_data = MarkdownDocParser.parse_file(abs_path)
-                    company = self._infer_company(rel_path)
-                    
-                    # Upsert
-                    self.db.upsert_document(
-                        path=rel_path,
-                        title=doc_data["title"],
-                        content=doc_data["content"],
-                        company=company,
-                        last_modified=doc_data["frontmatter"].get("last_updated_iso", "2026-05-25T00:00:00Z"),
-                        file_hash=disk_hash
-                    )
-                    added_count += 1
-                
+                    needs_update = True
+                    is_new = True
                 elif db_paths[rel_path] != disk_hash:
-                    # Modified document
+                    needs_update = True
+                    is_new = False
+                
+                if needs_update:
                     doc_data = MarkdownDocParser.parse_file(abs_path)
                     company = self._infer_company(rel_path)
+                    last_mod = doc_data["frontmatter"].get("last_updated_iso", "2026-05-25T00:00:00Z")
                     
-                    # Upsert
+                    # 1. Upsert document
                     self.db.upsert_document(
                         path=rel_path,
                         title=doc_data["title"],
                         content=doc_data["content"],
                         company=company,
-                        last_modified=doc_data["frontmatter"].get("last_updated_iso", "2026-05-25T00:00:00Z"),
+                        last_modified=last_mod,
                         file_hash=disk_hash
                     )
-                    updated_count += 1
+                    
+                    # 2. Chunk document
+                    chunks = chunker.chunk_document({
+                        "path": rel_path,
+                        "title": doc_data["title"],
+                        "content": doc_data["content"],
+                        "company": company,
+                        "last_modified": last_mod
+                    })
+                    
+                    # 3. Clear old chunks for this path to keep SQLite neat
+                    self.db.delete_chunks_by_document(rel_path)
+                    
+                    # 4. Embed and upsert chunks
+                    for c in chunks:
+                        vec_dict = embedder.embed_text(c.text)
+                        self.db.upsert_chunk(c.chunk_id, rel_path, c.text, vec_dict)
+                    
+                    if is_new:
+                        added_count += 1
+                    else:
+                        updated_count += 1
+
             except Exception as e:
                 logger.error(f"Error syncing file {rel_path}: {e}")
 
