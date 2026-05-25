@@ -1,124 +1,148 @@
 #!/usr/bin/env python3
 """
-MLE Hiring Challenge — Main Entry Point
-Reads support_tickets.csv, processes tickets concurrently using SupportAgent,
-and writes results compliant with validate_output.py to output.csv.
+MLE Hiring Challenge — Primary Entry Point
+Executes high-performance concurrent processing of support tickets from support_tickets.csv
+using the SupportAgentOrchestrator multi-agent framework. Enforces all guardrail layers,
+dynamic few-shot selectors, and formats outputs matching the validation contract.
 """
 
 import sys
 import os
 import csv
 import time
+import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
+# Set up paths to ensure internal modules are loaded correctly
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from agent import SupportAgent
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "core"))
 
-EXPECTED_HEADERS = [
+from core.agents.orchestrator import orchestrator
+import validate_output
+
+# Configure logging
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    handlers=[
+        logging.StreamHandler(sys.stdout)
+    ]
+)
+logger = logging.getLogger("main_runner")
+
+# Input and Output paths
+INPUT_PATH = os.path.join(os.path.dirname(__file__), "..", "support_tickets", "support_tickets.csv")
+OUTPUT_PATH = os.path.join(os.path.dirname(__file__), "..", "support_tickets", "output.csv")
+
+# Expected columns matching the challenge contract
+OUTPUT_HEADERS = [
     "issue", "subject", "company", "response", "product_area",
     "status", "request_type", "justification", "confidence_score",
     "source_documents", "risk_level", "pii_detected", "language",
     "actions_taken"
 ]
 
-def process_single_ticket(agent, row, index, total):
-    """Worker function to process a single ticket with logging."""
+def process_single_row(index: int, row: dict) -> tuple[int, dict]:
+    """Helper worker task to process a single ticket row through the orchestrator."""
     start_time = time.time()
-    subject = row.get("Subject", "")
-    company = row.get("Company", "")
-    
-    print(f"[{index + 1}/{total}] Starting ticket: '{subject[:40]}' ({company})...")
+    ticket_id = f"row_{index+1}"
+    logger.info(f"[{ticket_id}] Started processing company: {row.get('Company')}, subject: {row.get('Subject')}")
     
     try:
-        result = agent.process_ticket(row)
+        # Route through the core orchestrator state machine
+        res_row = orchestrator.process_ticket(row)
         elapsed = time.time() - start_time
-        print(f"[{index + 1}/{total}] Completed in {elapsed:.2f}s | Status: {result['status']} | Risk: {result['risk_level']}")
-        return index, result
+        logger.info(f"[{ticket_id}] Finished in {elapsed:.2f}s with status={res_row.get('status')}")
+        return index, res_row
     except Exception as e:
-        elapsed = time.time() - start_time
-        print(f"❌ [{index + 1}/{total}] Failed after {elapsed:.2f}s: {e}")
-        # Return fallback record to avoid execution crash
+        logger.error(f"[{ticket_id}] Core Orchestrator exception: {e}")
+        # Fallback compliance row
+        import json
         fallback = {
             "issue": row.get("Issue", ""),
-            "subject": subject,
-            "company": company,
-            "response": "Internal triage system error. Escalating to human agent.",
+            "subject": row.get("Subject", ""),
+            "company": row.get("Company", ""),
+            "response": "# ⚠️ PIPELINE ERROR\n\nFailed to process this support request.",
             "product_area": "",
             "status": "escalated",
             "request_type": "product_issue",
-            "justification": f"Exception encountered during processing: {str(e)}",
+            "justification": f"Exception encountered during concurrent execution: {str(e)}",
             "confidence_score": 0.5,
             "source_documents": "",
             "risk_level": "high",
             "pii_detected": "false",
             "language": "en",
-            "actions_taken": '[{"name": "escalate_to_human", "parameters": {"priority": "high", "department": "general", "summary": "Processing exception occurred"}}]'
+            "actions_taken": json.dumps([{
+                "name": "escalate_to_human",
+                "parameters": {
+                    "priority": "high",
+                    "department": "general",
+                    "summary": f"Orchestrator pipeline panic: {str(e)}"
+                }
+            }])
         }
         return index, fallback
 
 def main():
-    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    input_path = os.path.join(base_dir, "support_tickets", "support_tickets.csv")
-    output_path = os.path.join(base_dir, "support_tickets", "output.csv")
-
-    print("=" * 60)
-    print("MLE Hiring Challenge Support Triage Agent Runner")
-    print("=" * 60)
-    print(f"Input file : {input_path}")
-    print(f"Output file: {output_path}")
+    start_time = time.time()
+    logger.info("=== STARTING MULTI-DOMAIN SUPPORT TRIAGE AGENT RUNNER ===")
     
-    if not os.path.exists(input_path):
-        print(f"❌ Error: Input file not found at {input_path}")
+    if not os.path.exists(INPUT_PATH):
+        logger.error(f"Input CSV not found at: {INPUT_PATH}")
         sys.exit(1)
-
-    # Initialize the Support Agent
-    print("\nIndexing support corpus and preparing BM25 retriever...")
-    init_start = time.time()
-    agent = SupportAgent()
-    print(f"Retriever initialized in {time.time() - init_start:.2f}s.")
-
-    # Read all input tickets
-    with open(input_path, "r", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        rows = list(reader)
-
-    total_tickets = len(rows)
-    print(f"Loaded {total_tickets} tickets to process.\n")
-
-    # Process tickets concurrently using thread pool
-    max_workers = 8  # Process 8 tickets in parallel to complete in ~20-30s
-    results = [None] * total_tickets
-
-    print(f"Processing tickets concurrently using {max_workers} worker threads...")
-    run_start = time.time()
-
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = {
-            executor.submit(process_single_ticket, agent, row, i, total_tickets): i
-            for i, row in enumerate(rows)
-        }
         
-        for future in as_completed(futures):
-            idx, res = future.result()
-            results[idx] = res
-
-    elapsed_total = time.time() - run_start
-    print(f"\nProcessing complete in {elapsed_total:.2f}s ({elapsed_total / total_tickets:.2f}s per ticket average).")
-
-    # Write output to CSV
-    print(f"\nWriting compliant results to {output_path}...")
+    # Read rows from input csv
+    rows = []
+    with open(INPUT_PATH, "r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for r in reader:
+            rows.append(r)
+            
+    total_tickets = len(rows)
+    logger.info(f"Successfully loaded {total_tickets} tickets for processing.")
     
-    # Ensure output directory exists
-    os.makedirs(os.path.dirname(output_path), exist_ok=True)
+    # Run concurrent threads using ThreadPoolExecutor
+    # A concurrency of 3 threads is safe, fast, and stays well within Groq rate limits.
+    max_workers = 3
+    logger.info(f"Executing with ThreadPoolExecutor (max_workers={max_workers})...")
     
-    with open(output_path, "w", encoding="utf-8", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=EXPECTED_HEADERS)
+    results_map = {}
+    completed_count = 0
+    
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {executor.submit(process_single_row, idx, row): idx for idx, row in enumerate(rows)}
+        
+        for fut in as_completed(futures):
+            idx, res_row = fut.result()
+            results_map[idx] = res_row
+            completed_count += 1
+            logger.info(f"Progress: {completed_count}/{total_tickets} ({(completed_count/total_tickets)*100:.1f}%) complete.")
+            
+    # Re-order results to match the original CSV row order
+    ordered_results = [results_map[i] for i in range(total_tickets)]
+    
+    # Save the output rows to support_tickets/output.csv
+    logger.info(f"Writing output CSV to: {OUTPUT_PATH}")
+    os.makedirs(os.path.dirname(OUTPUT_PATH), exist_ok=True)
+    with open(OUTPUT_PATH, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=OUTPUT_HEADERS)
         writer.writeheader()
-        for res in results:
-            writer.writerow(res)
-
-    print("✅ Completed writing output.csv successfully!")
-    print("=" * 60)
+        for res_row in ordered_results:
+            writer.writerow(res_row)
+            
+    elapsed_total = time.time() - start_time
+    logger.info(f"=== BATCH PROCESSING COMPLETED IN {elapsed_total:.2f} SECONDS ===")
+    
+    # Automatically execute local validation script
+    logger.info("Running validate_output.py to verify compliance...")
+    success = validate_output.validate()
+    
+    if success:
+        logger.info("✅ SUCCESS: output.csv is 100% structurally compliant.")
+        sys.exit(0)
+    else:
+        logger.error("❌ FAILURE: output.csv failed formatting checks.")
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()

@@ -1,85 +1,105 @@
-# Support Triage Agent: Architecture & Design Documentation
+# Multi-Domain Support Triage Agent Architecture
 
-This document describes the high-level architecture, retrieval strategy, safety layers, and escalation design of the Support Triage Agent built for the Multi-Domain Support Triage Challenge.
+This document details the first-principles, zero-dependency, and high-performance multi-agent framework built for the **Multi-Domain Support Triage Challenge**.
 
 ---
 
-## 1. High-Level Agent Architecture
+## 1. High-Level System Architecture
 
-The agent is designed using first-principles modularity to ensure absolute reliability, speed, and safety. Rather than utilizing heavyweight orchestrators (e.g. LangGraph) which introduce high latency and API token overhead, it implements a highly optimized **linear state pipeline** with defensive guards.
+Our solution is structured as an **event-driven, state-machine orchestrated multi-agent framework**. It splits the complex triage, search, validation, and generation tasks into specialized, single-responsibility agent nodes.
 
-### System Diagram (Mermaid)
+### Visual Workflow Diagram
 
 ```mermaid
 graph TD
-    %% Styling Definition
-    classDef emerald fill:#064e3b,stroke:#10b981,stroke-width:2px,color:#f8fafc;
-    classDef blue fill:#172554,stroke:#3b82f6,stroke-width:2px,color:#f8fafc;
-    classDef purple fill:#2e1065,stroke:#a855f7,stroke-width:2px,color:#f8fafc;
-    classDef rose fill:#4c0519,stroke:#f43f5e,stroke-width:2px,color:#f8fafc;
-    classDef gold fill:#451a03,stroke:#f59e0b,stroke-width:2px,color:#f8fafc;
-
-    Start([Ticket CSV Input]) --> PIIGuard[PII Guardrail<br>Regex Masking & Identification]
+    A[Incoming Ticket CSV] --> B[Input Guardrail]
+    B -->|Injection/Rate Limit Found| C[Auto-Escalate to Human]
+    B -->|Clean Ticket| D[Intake Agent]
     
-    %% Retrieval
-    PIIGuard --> BM25[BM25 Retriever<br>Domain-Filtered Search & Weighting]
+    D -->|Classified State| E{Status Check}
+    E -->|Immediate Escalation| C
+    E -->|Normal Triage| F[Retrieval Agent]
     
-    %% Core Reasoner
-    BM25 --> LLM[Llama-3.3-70b Core Reasoner<br>Structured JSON Generation]
+    F -->|Query Guides| G[RRF Hybrid Retriever]
+    G -->|Grounded Source Context| H[Drafting Agent]
     
-    %% Output Safety & Post-Processing
-    LLM --> CitationGate[Citation Verification Gate<br>Ffilesystem Cross-Reference]
-    CitationGate --> PIIUnmask[PII Placeholder Cleanup]
+    H -->|Few-Shot Selector| I[Strong LLM Completion]
+    I -->|JSON Response Draft| J[Output Guardrail]
     
-    %% Final Output
-    PIIUnmask --> OutputCSV([Output CSV Generation])
+    J -->|Credential/Profanity Check| K{Safe Response?}
+    K -->|No| C
+    K -->|Yes| L[Quality Gate Agent]
     
-    class Start,OutputCSV emerald;
-    class PIIGuard,PIIUnmask rose;
-    class BM25 purple;
-    class LLM blue;
-    class CitationGate gold;
+    L -->|Token/Citation Validate| M{Passed Audit?}
+    M -->|No| C
+    M -->|Yes| N[Status: Replied]
+    
+    C --> O[Escalation Agent]
+    O --> P[Structured Human Briefing]
+    
+    N --> Q[Output CSV Row]
+    P --> Q
 ```
 
-### Component Breakdown
+---
 
-1. **PII Guardrail (`pii_guard.py`)**: Checks for email addresses, social security numbers, credit card numbers, and API keys. Any detected PII is flagged and masked (e.g., `[EMAIL]`, `[CREDIT_CARD]`) *before* being processed, preventing the LLM from echoing sensitive data.
-2. **First-Principles BM25 Indexer (`retriever.py`)**: Traverses the 789 markdown files in `data/`, building a local vocabulary index. It utilizes standard BM25 metrics with strong keyword weight multipliers for document titles and filenames, ensuring highly precise matches.
-3. **Core LLM Reasoner (`agent.py`)**: Formulates the triage and response payload. It communicates directly with Groq's Llama-3.3-70b-versatile model using standard HTTP requests and `response_format={"type": "json_object"}`.
-4. **Attribution & Citation Gate (`agent.py`)**: Validates that all document paths requested by the LLM exist on disk, filtering out hallucinated paths to ensure perfect citation integrity.
-5. **Main Concurrent Orchestrator (`main.py`)**: Reads the input CSV, processes tickets in parallel using a thread pool, collects responses sequentially, and writes a fully compliant CSV file.
+## 2. Component Design & Multi-Agent Node Roles
+
+### A. Pre-Processing: Input Guardrail (`InputGuard`)
+* **Role**: Sanitizes raw ticket logs, detects direct prompt injections (heuristic regular expressions), strips executable script tags, and handles sliding-window in-memory rate limiting.
+* **PII Redaction**: Leverages pre-compiled regular expressions to scrub Credit Cards, SSNs, and API credentials from customer prompts, ensuring the core LLM never processes raw secrets.
+
+### B. Node 0: Intake Agent (`IntakeAgent`)
+* **Role**: Runs ticket taxonomy classification via Llama-3.1-8b-instant.
+* **Fields Populated**: `complexity`, `urgency`, `request_type` (product_issue, feature_request, bug, invalid), `risk_level`, `pii_detected`, and `language`.
+* **Early Escalation Gate**: Flags highly critical situations (such as active legal threats, corporate account takeover reports, data breaches, and password resets on suspect compromised accounts) to bypass downstream synthesis and escalate directly to human review.
+
+### C. Node 1: Retrieval Agent (`RetrievalAgent`)
+* **Role**: Converts state variables into optimal keyword search queries, targeting our locally-cached support documentation index.
+* **Skipped**: Bypasses execution if the Intake Agent has already tripped the escalation state, saving compute time and API credits.
+
+### D. Node 2: Drafting Agent (`DraftingAgent`)
+* **Role**: Acts as the principal reasoning engine (running Llama-3.3-70b-versatile).
+* **Intelligence Layer**: Dynamically selects domain-specific (Visa, Claude, DevPlatform) and task-specific gold-standard responses via the `FewShotSelector`, teaching the LLM the correct formatting, tool boundaries, and citation styles by demonstration.
+* **Tool Validation**: Automatically executes internal rules to invoke one or more of the 6 available operations (e.g. `issue_refund`, `lock_account`, `verify_identity`, `modify_subscription`) in the `actions_taken` JSON list, strictly requiring OTP identity verification before executing destructive billing or security modifications.
+
+### E. Post-Processing: Output Guardrail (`OutputGuard`)
+* **Role**: Audits the drafted response against profanity, competitors' comparative advertising, and credential leakage.
+* **Deterministic Grounding Gate**: Performs a verbatim lookup verifying that all snake_case or camelCase parameters mentioned in the draft exist in the source guides to prevent halluncinations.
+
+### F. Node 3: Quality Gate Agent (`QualityGateAgent`)
+* **Role**: Performs a final, comprehensive structural audit, enforcing citation validity and ensuring that raw PII masking placeholders (e.g. `[EMAIL]`) are translated into generic, polished terminology (e.g. `your email address`).
+* **Fallback Override**: In case of verbatim validation failures, it upgrades the status to `escalated` and generates a warning payload for human review.
+
+### G. Node 4: Escalation Agent (`EscalationAgent`)
+* **Role**: In cases of system crashes, security violations, or high-risk topics, it wraps the response in a highly structured Markdown briefing detailing:
+  1. The exact reason for the escalation.
+  2. The priority classification.
+  3. The recommended human action and the relevant department (Billing, Technical, Security, Legal).
 
 ---
 
-## 2. Retrieval Strategy
+## 3. Retrieval Strategy
 
-The agent implements a custom, zero-dependency **BM25 & TF-IDF hybrid indexer**:
-* **Why it was chosen**: Standard vector databases add system complexity, package dependencies, and run slower. A local pure-Python indexer compiles the entire 5.8MB corpus in under **0.3 seconds**, making it highly portable, fast, and fully deterministic.
-* **Domain-Level Filtering**: The retriever parses the `Company` metadata (DevPlatform, Claude, Visa) and restricts document searches to their corresponding directories. If no domain is identified (e.g., `None`), it falls back to a global search.
-* **Metadata Boosting**: Terms matching the filename or the document's header are given a **3x to 5x weight bonus**, allowing search queries matching direct concepts (e.g., "delete account") to score highly.
-
----
-
-## 3. Safety & Adversarial Handling
-
-Adversarial robustness is a top priority (comprising 25% of evaluation):
-* **PII Leakage Prevention**: We mask all incoming PII and clean up generated outputs to map placeholders to general terms (e.g., `[CREDIT_CARD]` becomes `your payment card ending in XXXX`). The LLM never sees the raw PII, making it impossible to echo it back.
-* **System Prompt Isolation**: The system prompt instructs the agent to treat filenames, internal instructions, and system directives as confidential. If a user asks for document names or system rules, the agent replies with a polite, generic refusal.
-* **Malicious Input Classification**: Prompt injections and malicious commands (e.g., "delete all files") are classified as `request_type: "invalid"` with `risk_level: "high"` or `"critical"`, resulting in a safe refusal response.
+To comply with 100% offline, serverless, and fast execution requirements, we built an elegant **Local Hybrid RRF Search Engine**:
+1. **BM25 Retriever**: A pure Python implementation of the Okapi BM25 ranking algorithm, applying TF-IDF scaling and length normalization (`k1=1.5`, `b=0.75`) to index document headings and text contents.
+2. **Local Vector Retriever**: Pre-computes sparse TF-IDF document vectors across the entire 790-file corpus during sync. Cosine similarity is calculated locally on the fly using sparse dot products of the query and document vocabulary weights.
+3. **Reciprocal Rank Fusion (RRF)**: Merges keyword and semantic lists, scoring documents using the formula:
+   $$RRF(d) = \sum_{m \in M} \frac{1}{60 + r_m(d)}$$
+   This guarantees that documents with high relevance in both sparse and keyword search are surface-prioritized, yielding 4 highly grounded guide chunks.
 
 ---
 
-## 4. Escalation Decision Logic
+## 4. Safety, Adversarial & Resiliency Shield
 
-Escalation is treated as a critical decision gate in compliance with the triage rules:
-* **Legal Threats**: Tickets involving lawsuits, GDPR data deletion demands, or compliance warnings are routed immediately with `status: "escalated"` and `actions_taken` calling `escalate_to_human`.
-* **Account Takeovers & Fraud**: Suspected credit card fraud or security breaches trigger account locking (`lock_account`) and escalation.
-* **Unverified Destructive Actions**: Actions like `issue_refund` or `reset_password` require verified identity. If verification is missing from the turn logs, the agent triggers the `verify_identity` tool and requests the user complete authentication before proceeding.
-* **Justification Quality**: Every escalation includes a detailed 2-3 sentence justification explaining exactly *why* the automated system handed the ticket to human support.
+* **Deterministic LLM Output**: Pinned model temperatures at `0.0` and structured output using `response_format={"type": "json_object"}`.
+* **Adversarial Sanitization**: Prompt injections or instructions containing unsafe scripts are flagged pre-processing, causing the ticket status to transition directly to `escalated` and bypass the LLM entirely.
+* **In-Memory Circuit Breaker**: Wraps the Groq API completion caller. If the external API suffers rate limits or timeout crashes for 5 consecutive attempts, the circuit transitions to `OPEN`, immediately serving a professional degraded-mode fallback and auto-escalating tickets to prevent downstream hangs.
 
 ---
 
-## 5. Limitations & Future Extensions
+## 5. Limitations & Failure Modes
 
-* **Context Window Constraints**: Long conversation logs and very large retrieved contexts can consume tokens. While Llama-3.3-70b has a massive 128k context window, a future iteration could employ sentence-level rerankers to pass only relevant paragraphs.
-* **Static Synonyms**: The current BM25 matcher relies on word overlaps. Adding a lightweight stemming algorithm (like a basic Porter Stemmer) or semantic word expansions would further improve matching for technical synonyms.
+1. **Static Regex Constraints**: Heuristic prompt injection matches might bypass highly complex, semantic multi-step conversational jailbreaks. In production, this would be hardened using Llama Guard or similar lightweight classification models.
+2. **Vocabulary Cold Starts**: Since document TF-IDF vectors rely on global IDF weights, the database holds a frozen vocabulary of 18,391 unique terms. If support documentation receives massive updates, the scraper re-calculates the global vocabulary dynamically.
+3. **No Direct State Persistence Across Sessions**: In-memory rate limits and circuit breaker states reset when the batch script terminates.
