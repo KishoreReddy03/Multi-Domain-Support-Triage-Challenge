@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""
+MLE Hiring Challenge — SQLite-backed Ingestion Database
+Manages local indexing, incremental change tracking, and semantic caching with zero external server dependencies.
+"""
+
+import os
+import sqlite3
+import json
+import time
+
+class IngestionDB:
+    def __init__(self, db_name="support_corpus.db"):
+        # Resolve the db path relative to the repository root directory
+        base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        # Save DB in the 'data' directory
+        db_dir = os.path.join(base_dir, "data")
+        os.makedirs(db_dir, exist_ok=True)
+        self.db_path = os.path.join(db_dir, db_name)
+        self._init_db()
+
+    def _get_connection(self):
+        """Get database connection with timeout for multi-threaded safety."""
+        return sqlite3.connect(self.db_path, timeout=30.0)
+
+    def _init_db(self):
+        """Initializes tables for documents and persistent semantic caching."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            
+            # Documents table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS documents (
+                    path TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    company TEXT NOT NULL,
+                    last_modified TEXT,
+                    file_hash TEXT NOT NULL
+                )
+            """)
+            
+            # Cache table (Redis replacement for offline caching)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS semantic_cache (
+                    key_hash TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    expiry INTEGER NOT NULL
+                )
+            """)
+            
+            conn.commit()
+
+    def upsert_document(self, path, title, content, company, last_modified, file_hash):
+        """Upsert a document metadata record into the SQLite registry."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO documents (path, title, content, company, last_modified, file_hash)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(path) DO UPDATE SET
+                    title = excluded.title,
+                    content = excluded.content,
+                    company = excluded.company,
+                    last_modified = excluded.last_modified,
+                    file_hash = excluded.file_hash
+            """, (path, title, content, company, last_modified, file_hash))
+            conn.commit()
+
+    def get_document(self, path):
+        """Retrieve a single document record by relative path."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT path, title, content, company, last_modified, file_hash FROM documents WHERE path = ?", (path,))
+            row = cursor.fetchone()
+            if row:
+                return {
+                    "path": row[0],
+                    "title": row[1],
+                    "content": row[2],
+                    "company": row[3],
+                    "last_modified": row[4],
+                    "file_hash": row[5]
+                }
+            return None
+
+    def get_all_documents(self, company=None):
+        """Retrieve all indexed documents, optionally filtering by company."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            if company:
+                cursor.execute("SELECT path, title, content, company, last_modified, file_hash FROM documents WHERE company = ?", (company,))
+            else:
+                cursor.execute("SELECT path, title, content, company, last_modified, file_hash FROM documents")
+            
+            rows = cursor.fetchall()
+            documents = []
+            for row in rows:
+                documents.append({
+                    "path": row[0],
+                    "title": row[1],
+                    "content": row[2],
+                    "company": row[3],
+                    "last_modified": row[4],
+                    "file_hash": row[5]
+                })
+            return documents
+
+    def set_cache(self, key_hash, json_val, ttl_seconds=86400):
+        """Set a JSON value in the cache table with a given TTL."""
+        expiry = int(time.time()) + ttl_seconds
+        val_str = json.dumps(json_val)
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("""
+                INSERT INTO semantic_cache (key_hash, value, expiry)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key_hash) DO UPDATE SET
+                    value = excluded.value,
+                    expiry = excluded.expiry
+            """, (key_hash, val_str, expiry))
+            conn.commit()
+
+    def get_cache(self, key_hash):
+        """Get a cached value if it exists and has not expired."""
+        now = int(time.time())
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT value, expiry FROM semantic_cache WHERE key_hash = ?", (key_hash,))
+            row = cursor.fetchone()
+            if row:
+                val_str, expiry = row
+                if expiry >= now:
+                    try:
+                        return json.loads(val_str)
+                    except Exception:
+                        pass
+                else:
+                    # Clear expired cache item
+                    cursor.execute("DELETE FROM semantic_cache WHERE key_hash = ?", (key_hash,))
+                    conn.commit()
+            return None
+
+    def clear_cache(self):
+        """Deletes all entries in the cache."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM semantic_cache")
+            conn.commit()
+
+if __name__ == "__main__":
+    print("SQLite Ingestion DB Test:")
+    db = IngestionDB("test_corpus.db")
+    print("Database path:", db.db_path)
+    
+    # Test document upsert
+    db.upsert_document(
+        "data/test.md",
+        "Test Doc",
+        "This is test content.",
+        "Claude",
+        "2026-05-25",
+        "hash123"
+    )
+    
+    doc = db.get_document("data/test.md")
+    print("Upserted Doc:", doc)
+    
+    # Test caching
+    db.set_cache("key_hash_abc", {"status": "replied", "response": "Yes"}, ttl_seconds=5)
+    cached = db.get_cache("key_hash_abc")
+    print("Cached Value:", cached)
+    
+    time.sleep(2)
+    # Re-verify is active
+    print("Cached after 2s:", db.get_cache("key_hash_abc"))
+    
+    # Clean up test DB file
+    if os.path.exists(db.db_path):
+        os.remove(db.db_path)
+        print("Cleaned up test DB successfully.")

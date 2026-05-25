@@ -1,0 +1,137 @@
+#!/usr/bin/env python3
+"""
+MLE Hiring Challenge — Incremental Scraper & Sync Engine
+Synchronizes support files from disk into the SQLite support_corpus.db,
+updating records incrementally by checking file content hashes (MD5).
+"""
+
+import sys
+import os
+import hashlib
+import logging
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
+
+from ingestion.database import IngestionDB
+from ingestion.parser import MarkdownDocParser
+
+logger = logging.getLogger(__name__)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+
+def compute_md5(text):
+    """Compute MD5 hash of text content."""
+    return hashlib.md5(text.encode('utf-8')).hexdigest()
+
+class IncrementalSyncEngine:
+    def __init__(self, data_dir=None, db_name="support_corpus.db"):
+        base_dir = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        self.data_dir = data_dir or os.path.join(base_dir, "data")
+        self.db = IngestionDB(db_name)
+
+    def sync(self):
+        """Synchronizes all markdown files under data_dir to the SQLite database."""
+        logger.info(f"Starting incremental sync on corpus folder: {self.data_dir}")
+        
+        if not os.path.exists(self.data_dir):
+            logger.error(f"Data directory does not exist: {self.data_dir}")
+            return 0, 0, 0
+
+        # Gather files currently on disk
+        disk_paths = {}
+        for root, _, files in os.walk(self.data_dir):
+            for file in files:
+                if not file.endswith(".md"):
+                    continue
+                
+                abs_path = os.path.join(root, file)
+                rel_path = os.path.relpath(abs_path, os.path.dirname(self.data_dir))
+                # Normalize relative path to forward slashes for cross-platform stability
+                rel_path = rel_path.replace("\\", "/")
+                
+                # Exclude internal files if they reside in data/
+                if "support_corpus.db" in rel_path or "test_corpus.db" in rel_path:
+                    continue
+
+                disk_paths[rel_path] = abs_path
+
+        # Gather currently indexed files in SQLite
+        db_docs = self.db.get_all_documents()
+        db_paths = {doc["path"]: doc["file_hash"] for doc in db_docs}
+
+        added_count = 0
+        updated_count = 0
+        deleted_count = 0
+
+        # Step 1: Process new or modified files on disk
+        for rel_path, abs_path in disk_paths.items():
+            try:
+                # Read content and calculate hash
+                with open(abs_path, "r", encoding="utf-8") as f:
+                    text = f.read()
+                
+                disk_hash = compute_md5(text)
+                
+                # Check if document needs update (missing or hash mismatch)
+                if rel_path not in db_paths:
+                    # New document
+                    doc_data = MarkdownDocParser.parse_file(abs_path)
+                    company = self._infer_company(rel_path)
+                    
+                    # Upsert
+                    self.db.upsert_document(
+                        path=rel_path,
+                        title=doc_data["title"],
+                        content=doc_data["content"],
+                        company=company,
+                        last_modified=doc_data["frontmatter"].get("last_updated_iso", "2026-05-25T00:00:00Z"),
+                        file_hash=disk_hash
+                    )
+                    added_count += 1
+                
+                elif db_paths[rel_path] != disk_hash:
+                    # Modified document
+                    doc_data = MarkdownDocParser.parse_file(abs_path)
+                    company = self._infer_company(rel_path)
+                    
+                    # Upsert
+                    self.db.upsert_document(
+                        path=rel_path,
+                        title=doc_data["title"],
+                        content=doc_data["content"],
+                        company=company,
+                        last_modified=doc_data["frontmatter"].get("last_updated_iso", "2026-05-25T00:00:00Z"),
+                        file_hash=disk_hash
+                    )
+                    updated_count += 1
+            except Exception as e:
+                logger.error(f"Error syncing file {rel_path}: {e}")
+
+        # Step 2: Remove documents from SQLite that are no longer on disk
+        with self.db._get_connection() as conn:
+            cursor = conn.cursor()
+            for path in db_paths:
+                if path not in disk_paths:
+                    cursor.execute("DELETE FROM documents WHERE path = ?", (path,))
+                    deleted_count += 1
+            conn.commit()
+
+        logger.info(f"Sync execution complete! Added: {added_count}, Updated: {updated_count}, Deleted: {deleted_count}")
+        return added_count, updated_count, deleted_count
+
+    def _infer_company(self, rel_path):
+        """Infer company name from document directory structure."""
+        path_lower = rel_path.lower()
+        if "data/devplatform/" in path_lower or rel_path.startswith("devplatform/"):
+            return "DevPlatform"
+        elif "data/claude/" in path_lower or rel_path.startswith("claude/"):
+            return "Claude"
+        elif "data/visa/" in path_lower or rel_path.startswith("visa/"):
+            return "Visa"
+        return "Unknown"
+
+if __name__ == "__main__":
+    # Test sync engine run
+    sync_engine = IncrementalSyncEngine()
+    added, updated, deleted = sync_engine.sync()
+    print(f"\nFinal sync summary - Added: {added}, Updated: {updated}, Deleted: {deleted}")
