@@ -125,9 +125,9 @@ class SupportAgentOrchestrator:
             "justification": state.get("justification", "Processed successfully."),
             "confidence_score": state["confidence_score"],
             "source_documents": state["source_documents"],
-            "risk_level": state["risk_level"],
-            "pii_detected": state["pii_detected"],
-            "language": state["language"],
+            "risk_level": state.get("risk_level", "medium") or "medium",
+            "pii_detected": state.get("pii_detected", "false") or "false",
+            "language": state.get("language", "en") or "en",
             "actions_taken": json.dumps(state["actions_taken"])
         }
 
