@@ -6,9 +6,6 @@ Uses Groq Llama-3.3-70b-versatile via standard HTTP requests with robust retry l
 
 import sys
 import os
-import json
-import time
-import requests
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from config import GROQ_API_KEY, GROQ_BASE_URL, MODEL_NAME

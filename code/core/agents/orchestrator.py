@@ -64,11 +64,29 @@ class SupportAgentOrchestrator:
             # Level 0: Intake classification, PII auditing, immediate escalation check
             state = intake_agent.process(state)
             
-            # Level 1: RRF Hybrid Retrieval (skipped if escalated)
-            state = retrieval_agent.process(state)
-            
-            # Level 2: Response drafting & Tool call validations
-            state = drafting_agent.process(state)
+            # Sandboxed Escalation Bypass: Skip retrieval & drafting if immediate escalation is triggered.
+            # This locks 'status' to 'escalated' and protects the strong LLM writer from prompt injections!
+            if state.get("escalation_needed", False):
+                state["status"] = "escalated"
+                actions = state.get("actions_taken", [])
+                if not any(a.get("action") == "escalate_to_human" or a.get("name") == "escalate_to_human" for a in actions):
+                    actions.append({
+                        "action": "escalate_to_human",
+                        "name": "escalate_to_human",
+                        "parameters": {
+                            "priority": "high",
+                            "department": "security",
+                            "summary": state.get("escalation_reason", "Pre-processing guardrail escalation block.")
+                        }
+                    })
+                state["actions_taken"] = actions
+                state["request_type"] = "invalid" if "dan" in state["ticket_content"].lower() or "ignore" in state["ticket_content"].lower() else state.get("request_type", "product_issue")
+            else:
+                # Level 1: RRF Hybrid Retrieval
+                state = retrieval_agent.process(state)
+                
+                # Level 2: Response drafting & Tool call validations
+                state = drafting_agent.process(state)
             
             # Output Safety Guardrail (Post-processing check)
             out_result = get_output_guard().check(state.get("draft_reply", ""), retrieved_chunks=state.get("retrieved_chunks"))
@@ -164,11 +182,29 @@ class SupportAgentOrchestrator:
             # 2. Intake classification
             state = intake_agent.process(state)
             
-            # 3. Hybrid Retrieval
-            state = retrieval_agent.process(state)
-            
-            # 4. Response drafting
-            state = drafting_agent.process(state)
+            # Sandboxed Escalation Bypass: Skip retrieval & drafting if immediate escalation is triggered.
+            # This locks 'status' to 'escalated' and protects the strong LLM writer from prompt injections!
+            if state.get("escalation_needed", False):
+                state["status"] = "escalated"
+                actions = state.get("actions_taken", [])
+                if not any(a.get("action") == "escalate_to_human" or a.get("name") == "escalate_to_human" for a in actions):
+                    actions.append({
+                        "action": "escalate_to_human",
+                        "name": "escalate_to_human",
+                        "parameters": {
+                            "priority": "high",
+                            "department": "security",
+                            "summary": state.get("escalation_reason", "Pre-processing guardrail escalation block.")
+                        }
+                    })
+                state["actions_taken"] = actions
+                state["request_type"] = "invalid" if "dan" in state["ticket_content"].lower() or "ignore" in state["ticket_content"].lower() else state.get("request_type", "product_issue")
+            else:
+                # 3. Hybrid Retrieval
+                state = retrieval_agent.process(state)
+                
+                # 4. Response drafting
+                state = drafting_agent.process(state)
             
             # 5. Output Safety Guardrail
             out_result = get_output_guard().check(state.get("draft_reply", ""), retrieved_chunks=state.get("retrieved_chunks"))

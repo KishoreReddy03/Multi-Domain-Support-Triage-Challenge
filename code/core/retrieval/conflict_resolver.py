@@ -4,6 +4,7 @@ Identifies and resolves contradictions, outdated policies, or redundant support 
 using metadata parsing, document dates, and domain authority filters.
 """
 
+import re
 import logging
 from typing import Any
 from datetime import datetime
