@@ -132,6 +132,82 @@ class SupportAgentOrchestrator:
             "actions_taken": json.dumps(state["actions_taken"])
         }
 
+    def process_ticket_state(self, row: dict) -> dict:
+        """
+        Executes the full pipeline and returns the raw TicketState dictionary
+        with all intermediate metrics, Chain-of-Thought logs, and reasoning steps.
+        """
+        issue_raw = row.get("Issue", "").strip()
+        subject = row.get("Subject", "").strip()
+        company = row.get("Company", "").strip()
+
+        state = create_initial_state(
+            ticket_content=issue_raw,
+            subject=subject,
+            company=company
+        )
+
+        try:
+            # 1. Input Safety Guardrail
+            guard_result = get_input_guard().check(state["ticket_content"], customer_id=state["company"])
+            state["ticket_content"] = guard_result.sanitized_content
+            state["pii_detected"] = "true" if guard_result.pii_detected else "false"
+            
+            if not guard_result.is_safe:
+                state["status"] = "escalated"
+                state["escalation_needed"] = True
+                state["escalation_reason"] = f"Pre-processing guardrail safety block: {'; '.join(guard_result.warnings)}"
+                state["risk_level"] = "high"
+
+            # 2. Intake classification
+            state = intake_agent.process(state)
+            
+            # 3. Hybrid Retrieval
+            state = retrieval_agent.process(state)
+            
+            # 4. Response drafting
+            state = drafting_agent.process(state)
+            
+            # 5. Output Safety Guardrail
+            out_result = get_output_guard().check(state.get("draft_reply", ""), retrieved_chunks=state.get("retrieved_chunks"))
+            state["draft_reply"] = out_result.modified_reply
+            if not out_result.is_safe:
+                state["status"] = "escalated"
+                state["justification"] = f"Post-processing safety violation: {'; '.join(out_result.warnings)}"
+                actions = state.get("actions_taken", [])
+                if not any(a.get("name") == "escalate_to_human" for a in actions):
+                    actions.append({
+                        "name": "escalate_to_human",
+                        "parameters": {
+                            "priority": "high",
+                            "department": "security",
+                            "summary": f"Post-processing safety violation: {out_result.warnings[0]}"
+                        }
+                    })
+                state["actions_taken"] = actions
+
+            # 6. Quality Gate verbatim and token audit
+            state = quality_gate_agent.process(state)
+            
+            # 7. Escalation Agent
+            state = escalation_agent.process(state)
+            
+        except Exception as e:
+            state["status"] = "escalated"
+            state["draft_reply"] = f"# ⚠️ SYSTEM ERROR\n\nPipeline exception: {str(e)}"
+            state["justification"] = f"Runtime pipeline error: {str(e)}"
+            state["confidence_score"] = 0.5
+            state["actions_taken"] = [{
+                "name": "escalate_to_human",
+                "parameters": {
+                    "priority": "high",
+                    "department": "general",
+                    "summary": f"Dashboard pipeline crash: {str(e)}"
+                }
+            }]
+            
+        return state
+
 # Singleton module instance
 orchestrator = SupportAgentOrchestrator()
 
