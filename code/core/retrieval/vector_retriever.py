@@ -85,8 +85,8 @@ class VectorRetriever:
         if not q_vec:
             return []
 
-        # 2. Retrieve all active chunks filtered by company
-        chunks = self.db.get_all_chunks(company=company)
+        # 2. Retrieve all active chunks globally (ignoring hard filters to handle miscategorizations)
+        chunks = self.db.get_all_chunks(company=None)
         if not chunks:
             return []
 
@@ -107,13 +107,9 @@ class VectorRetriever:
             path_lower = c["doc_path"].lower()
             query_lower = query.lower()
             
-            # Soft boost for metadata overlaps
-            for token, w_id in embedder.vocab.items():
-                if w_id in q_vec:
-                    if token in title_lower:
-                        score += 0.05
-                    if token in path_lower:
-                        score += 0.08
+            # Apply soft relevance boost if the chunk matches the target company
+            if company and c["company"] == company:
+                score += 0.08
 
             if score >= score_threshold:
                 results.append(

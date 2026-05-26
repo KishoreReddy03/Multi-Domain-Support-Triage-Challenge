@@ -50,8 +50,8 @@ class BM25Retriever:
         if not query_tokens:
             return []
 
-        # 1. Fetch documents from SQLite filtered by company
-        documents = self.db.get_all_documents(company=company)
+        # 1. Fetch documents globally (ignoring hard filters to handle miscategorizations)
+        documents = self.db.get_all_documents(company=None)
         if not documents:
             return []
 
@@ -114,6 +114,11 @@ class BM25Retriever:
                     score += 1.5
                 if term in path_lower:
                     score += 2.5
+
+            # Apply soft relevance boost if the document matches the query company
+            doc_company = p_doc["record"]["company"]
+            if company and doc_company == company:
+                score += 3.0
 
             if score > 0.0:
                 scored_results.append((p_doc["record"], score))
