@@ -136,3 +136,35 @@ To comply with 100% offline, serverless, and fast execution requirements, we bui
 
 ### D. Identified Failure Mode
 * **Rate-Limit Triggered Escalation Overload**: When Groq rate limits are hit during peak batch execution, the API can return 429 errors. If our rate backoff retry logic is exhausted, the Circuit Breaker trips to `OPEN` and defaults the ticket to human escalation. In high-traffic scenarios, this causes an "escalation storm" where simple FAQs get routed to humans because of transient LLM downtime. A production-grade mitigation would implement multi-provider failover routing (e.g., dynamic fallback to OpenAI or Anthropic API keys) before opening the circuit.
+
+---
+
+## 7. Advanced Architectural Upgrades
+
+To guarantee industry-grade robustness, compliance, and reasoning accuracy, we have integrated a suite of modular architectural enhancements:
+
+### A. Dynamic Retrieval Conflict Resolution (`RetrievalConflictResolver`)
+* **File**: `code/core/retrieval/conflict_resolver.py`
+* **Mechanism**: When hybrid retrieval pulls multiple matching guides, they may contain outdated parameters or contradictory statements (e.g. older pricing policies vs. newer updates). The `RetrievalConflictResolver` automatically evaluates document metadata, sorts chunks by date, filters out older policy duplicates on identical topics, and issues a structured conflict resolution brief to guide the downstream `DraftingAgent`.
+
+### B. Mathematical Confidence Calibration (`ConfidenceCalibrator`)
+* **File**: `code/core/agents/confidence_calibration.py`
+* **Mechanism**: Replaces subjective LLM self-confidence metrics with a highly structured, objective calibration formula. It penalizes confidence scores based on:
+  1. Complete absence or low relevance of supporting retrieval chunks.
+  2. Ticket complexity bounds (complex tickets incur a natural uncertainty discount).
+  3. Retrieval conflict flags (if discrepant policies are detected).
+  4. PII presence adjustments.
+  5. Successful human hand-off configurations (escalations default to 1.0 confidence).
+
+### C. Clearer Reasonings (Chain-of-Thought)
+* **Node**: `DraftingAgent`
+* **Mechanism**: Upgraded system prompts to enforce structured step-by-step reasoning in a dedicated JSON parameter (`reasoning_steps`) before selecting administrative tools or completing responses. This covers fact verification, conflict evaluation, language verification, and OTP authentication checks.
+
+### D. Native Multi-Language Response Routing
+* **Node**: `DraftingAgent`
+* **Mechanism**: Dynamically reads the intake classification language (e.g. `es`, `fr`, `zh`) and automatically drafts all customer-facing communications in the identical native locale, ensuring cultural appropriateness and compliance.
+
+### E. Automated Adversarial Robustness Diagnostics
+* **File**: `code/test_adversarial_robustness.py`
+* **Mechanism**: An active, terminal-based diagnostic checking utility that runs adversarial probes (phishing, direct DAN prompt injections, GDPR Articles, and PII leaks) through our orchestrator state machine. This guarantees our safety layers prevent data leaks and maintain perfect isolation from malicious prompt inputs.
+

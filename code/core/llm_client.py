@@ -26,10 +26,17 @@ _thread_pool = ThreadPoolExecutor(max_workers=16)
 
 def call_llm_sync(messages, model=STRONG_MODEL, use_json=True, max_tokens=1500, temperature=0.0):
     """
-    Core synchronous chat completion caller with exponential backoff.
+    Core synchronous chat completion caller with exponential backoff and circuit breaker safety.
     """
     if not GROQ_API_KEY:
         raise ValueError("GROQ_API_KEY is not defined in the environment. Please configure your .env file.")
+
+    # 1. Check Circuit Breaker availability
+    from core.guardrails.circuit_breaker import get_circuit_breaker
+    cb = get_circuit_breaker()
+    if not cb.is_available():
+        logger.error(f"Circuit Breaker for {cb.service_name} is OPEN. Refusing LLM call to prevent timeouts.")
+        raise RuntimeError(f"Circuit Breaker active: service {cb.service_name} is currently degraded.")
 
     headers = {
         "Authorization": f"Bearer {GROQ_API_KEY}",
@@ -60,6 +67,7 @@ def call_llm_sync(messages, model=STRONG_MODEL, use_json=True, max_tokens=1500, 
             
             if response.status_code == 200:
                 data = response.json()
+                cb.record_success()
                 return data["choices"][0]["message"]["content"]
             
             elif response.status_code == 429:
@@ -79,6 +87,8 @@ def call_llm_sync(messages, model=STRONG_MODEL, use_json=True, max_tokens=1500, 
             logger.error(f"HTTP request failed: {e}. Retrying in {sleep_time:.2f}s...")
             time.sleep(sleep_time)
 
+    # 2. Record failure to trip circuit
+    cb.record_failure()
     raise RuntimeError("Failed to complete LLM call after maximum retries.")
 
 async def call_llm_async(messages, model=STRONG_MODEL, use_json=True, max_tokens=1500, temperature=0.0):

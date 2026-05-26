@@ -71,6 +71,7 @@ class IncrementalSyncEngine:
                 pass
         
         embedder.fit(all_texts)
+        embedder.save_to_db()
         logger.info(f"Embedder trained on {len(all_texts)} files. Vocabulary: {len(embedder.vocab)} terms.")
 
         # Gather currently indexed files in SQLite

@@ -91,7 +91,10 @@ Output ONLY valid JSON."""
             })
 
         # Record PII detection status in state
-        state["pii_detected"] = "true" if pii_detected_global else "false"
+        if pii_detected_global or state.get("pii_detected") == "true":
+            state["pii_detected"] = "true"
+        else:
+            state["pii_detected"] = "false"
 
         # 2. Call the fast LLM for initial structured classification
         turns_str = json.dumps(masked_turns, indent=2)

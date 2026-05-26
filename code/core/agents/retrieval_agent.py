@@ -14,12 +14,14 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from core.agents.state import TicketState, SourceResult
 from retrieval.hybrid import HybridRetriever
+from retrieval.reranker import CrossEncoderReranker
 
 logger = logging.getLogger(__name__)
 
 class RetrievalAgent:
     def __init__(self, db_name="support_corpus.db"):
         self.retriever = HybridRetriever(db_name)
+        self.reranker = CrossEncoderReranker()
 
     def process(self, state: TicketState) -> TicketState:
         """Fetch matching support chunks and populate retrieved_chunks state."""
@@ -51,33 +53,48 @@ class RetrievalAgent:
         
         logger.info(f"Retrieval Agent searching hybrid index for query: '{query[:60]}' ({company})...")
 
-        # Execute hybrid search, retrieving top 2 matching chunks
+        # Execute hybrid search, retrieving top 4 candidate chunks
         try:
-            results = self.retriever.retrieve(query, company=company, top_k=2)
+            results = self.retriever.retrieve(query, company=company, top_k=4)
+            # Rerank to top 2 chunks (Lexical / CrossEncoder)
+            results = self.reranker.rerank(query, results, top_k=2)
         except Exception as e:
-            logger.error(f"Hybrid retrieval failed: {e}")
+            logger.error(f"Hybrid retrieval and rerank failed: {e}")
             results = []
 
         # Convert to SourceResult dicts and save to state
         retrieved_chunks = []
         doc_paths = []
         for r in results:
-            retrieved_chunks.append(SourceResult(
-                chunk_id=r.chunk_id,
-                text=r.text,
-                score=r.score,
-                source_url=r.source_url,
-                source_type=r.source_type,
-                title=r.title,
-                date=r.date
-            ))
+            retrieved_chunks.append({
+                "chunk_id": r.chunk_id,
+                "text": r.text,
+                "score": r.score,
+                "source_url": r.source_url,
+                "source_type": r.source_type,
+                "title": r.title,
+                "date": r.date
+            })
             if r.source_url not in doc_paths:
                 doc_paths.append(r.source_url)
 
-        state["retrieved_chunks"] = retrieved_chunks
-        state["source_documents"] = ",".join(doc_paths)
+        # Run Advanced Retrieval Conflict Resolution
+        from retrieval.conflict_resolver import RetrievalConflictResolver
+        resolved_chunks, conflict_summary = RetrievalConflictResolver.resolve_conflicts(retrieved_chunks, query)
         
-        logger.info(f"Retrieved {len(retrieved_chunks)} relevant chunks from {len(doc_paths)} source documents.")
+        state["retrieved_chunks"] = resolved_chunks
+        state["conflict_notes"] = conflict_summary
+        
+        # Keep source_documents matched to resolved chunks
+        resolved_doc_paths = []
+        for rc in resolved_chunks:
+            if rc["source_url"] not in resolved_doc_paths:
+                resolved_doc_paths.append(rc["source_url"])
+        state["source_documents"] = ",".join(resolved_doc_paths)
+        
+        logger.info(f"Retrieved {len(resolved_chunks)} relevant chunks from {len(resolved_doc_paths)} source documents.")
+        if conflict_summary:
+            logger.info("Retrieval Conflict Resolver resolved discrepancies between sources.")
         return state
 
 # Singleton module instance

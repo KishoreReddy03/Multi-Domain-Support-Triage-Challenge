@@ -16,6 +16,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from ingestion.parser import tokenize
 
+import logging
+
+logger = logging.getLogger(__name__)
+
 class DocumentEmbedder:
     """
     First-principles TF-IDF document embedder.
@@ -26,6 +30,29 @@ class DocumentEmbedder:
         self.idf = {}        # maps word_id -> idf_value
         self.doc_count = 0
         self.df = Counter()   # document frequency per word
+
+    def load_from_db(self, db_name="support_corpus.db"):
+        """Load vocabulary and IDF weights from SQLite."""
+        try:
+            from ingestion.database import IngestionDB
+            db = IngestionDB(db_name)
+            vocab, idf = db.load_vocabulary()
+            if vocab:
+                self.vocab = vocab
+                self.idf = idf
+        except Exception:
+            pass
+
+    def save_to_db(self, db_name="support_corpus.db"):
+        """Save vocabulary and IDF weights to SQLite."""
+        if not self.vocab:
+            return
+        try:
+            from ingestion.database import IngestionDB
+            db = IngestionDB(db_name)
+            db.save_vocabulary(self.vocab, self.idf)
+        except Exception:
+            pass
 
     def fit(self, texts: list[str]):
         """Build vocabulary and compute inverse document frequency (IDF)."""
@@ -63,6 +90,9 @@ class DocumentEmbedder:
         """
         if not text:
             return {}
+
+        if not self.vocab:
+            self.load_from_db()
 
         tokens = tokenize(text)
         if not tokens:

@@ -27,6 +27,16 @@ class DraftingAgent:
     """
     SYSTEM_PROMPT = """You are a premier tier-3 support drafting engine. Your task is to review a ticket's classification state, conversation logs, and retrieved support guides, and write the final response.
 
+--- CHAIN-OF-THOUGHT REASONING ---
+You MUST perform a systematic step-by-step reasoning analysis in the 'reasoning_steps' field before selecting actions or drafting your final answer. Specifically:
+1. Fact verification: Identify user requests and list what the retrieved chunks explicitly say about them.
+2. Conflict check: Highlight if any conflict notes were provided or if documents have discrepant version details, and detail the resolution.
+3. Language check: Verify the user's detected language and ensure your final customer-facing reply is fully and natively written in that exact language.
+4. Action logic: Deduce whether destructive/modification actions require identity verification first.
+
+--- MULTI-LANGUAGE RULE ---
+You MUST write the customer-facing 'response' in the exact language detected (e.g. if 'language' is 'es', reply in Spanish. If 'fr', reply in French. If 'en', reply in English). Maintain a highly professional and empathetic tone appropriate to that locale.
+
 --- INTERNAL TOOLS SCHEMA ---
 You have access to these 6 tools. Include necessary tool calls in 'actions_taken':
 1. issue_refund(transaction_id: string, amount: number, reason: 'duplicate' | 'fraud' | 'customer_request' | 'service_failure')
@@ -65,7 +75,13 @@ You have access to these 6 tools. Include necessary tool calls in 'actions_taken
 Output ONLY a valid JSON object matching this schema:
 {{
     "status": "replied|escalated",
-    "response": "Your customer-facing response (or escalation briefing if escalated). Grounded ONLY in the docs.",
+    "reasoning_steps": [
+        "Step 1: Fact verification...",
+        "Step 2: Conflict analysis...",
+        "Step 3: Language check...",
+        "Step 4: Tool deduction..."
+    ],
+    "response": "Your customer-facing response (or escalation briefing if escalated). Written completely in the user's detected language, grounded ONLY in the docs.",
     "justification": "Brief 2-3 sentence technical justification of your choices.",
     "confidence_score": 0.0 - 1.0,
     "actions_taken": [
@@ -123,6 +139,8 @@ Output ONLY a valid JSON object matching this schema:
             f"Request Type: {state.get('request_type', 'product_issue')}\n"
             f"Product Area: {state.get('product_area', '')}\n"
             f"PII Detected in state: {state.get('pii_detected', 'false')}\n"
+            f"Language: {state.get('language', 'en')}\n"
+            f"Retrieval Conflict Notes: {state.get('conflict_notes', '')}\n"
             f"Immediate Escalation Needed: {state.get('escalation_needed', False)}\n"
             f"Immediate Escalation Reason: {state.get('escalation_reason', '')}\n\n"
             f"{few_shot_str}\n\n"
@@ -134,7 +152,7 @@ Output ONLY a valid JSON object matching this schema:
         )
 
         try:
-            res_str = call_strong(user_content, max_tokens=600, use_json=True, system=self.SYSTEM_PROMPT)
+            res_str = call_strong(user_content, max_tokens=700, use_json=True, system=self.SYSTEM_PROMPT)
             res_json = json.loads(res_str)
         except Exception as e:
             logger.error(f"Drafting Agent strong model call failed: {e}. Using fallback escalation.")
@@ -163,7 +181,19 @@ Output ONLY a valid JSON object matching this schema:
             
         state["draft_reply"] = final_response
         state["justification"] = res_json.get("justification", "Response drafted successfully.")
-        state["confidence_score"] = float(res_json.get("confidence_score", 0.9))
+        
+        # 6. Apply Confidence Calibration Heuristics
+        from core.agents.confidence_calibration import ConfidenceCalibrator
+        raw_confidence = float(res_json.get("confidence_score", 0.9))
+        calibrated_score = ConfidenceCalibrator.calibrate(
+            llm_score=raw_confidence,
+            retrieved_chunks=chunks,
+            escalation_needed=state.get("escalation_needed", False) or state["status"] == "escalated",
+            pii_detected=state.get("pii_detected", "false") == "true",
+            complexity=state.get("complexity", "moderate"),
+            conflict_resolved=bool(state.get("conflict_notes", ""))
+        )
+        state["confidence_score"] = calibrated_score
         
         actions = res_json.get("actions_taken", [])
         if not isinstance(actions, list):

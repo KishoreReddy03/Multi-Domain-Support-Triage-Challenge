@@ -53,12 +53,13 @@ class SupportAgentOrchestrator:
             # Input Safety Guardrail (Pre-processing check)
             guard_result = get_input_guard().check(state["ticket_content"], customer_id=state["company"])
             state["ticket_content"] = guard_result.sanitized_content
+            state["pii_detected"] = "true" if guard_result.pii_detected else "false"
+            
             if not guard_result.is_safe:
                 state["status"] = "escalated"
                 state["escalation_needed"] = True
                 state["escalation_reason"] = f"Pre-processing guardrail safety block: {'; '.join(guard_result.warnings)}"
                 state["risk_level"] = "high"
-                state["pii_detected"] = "true" if guard_result.pii_detected else "false"
 
             # Level 0: Intake classification, PII auditing, immediate escalation check
             state = intake_agent.process(state)

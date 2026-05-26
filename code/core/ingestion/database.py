@@ -59,6 +59,15 @@ class IngestionDB:
                     expiry INTEGER NOT NULL
                 )
             """)
+
+            # Vocabulary table
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS vocabulary (
+                    word_id INTEGER PRIMARY KEY,
+                    word TEXT UNIQUE NOT NULL,
+                    idf REAL NOT NULL
+                )
+            """)
             
             conn.commit()
 
@@ -186,6 +195,31 @@ class IngestionDB:
                     "last_modified": row[6]
                 })
             return chunks
+
+    def save_vocabulary(self, vocab_dict, idf_dict):
+        """Save vocabulary words and their IDF values to SQLite database."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM vocabulary")
+            data = [(w_id, word, idf_dict[w_id]) for word, w_id in vocab_dict.items()]
+            cursor.executemany("""
+                INSERT INTO vocabulary (word_id, word, idf)
+                VALUES (?, ?, ?)
+            """, data)
+            conn.commit()
+
+    def load_vocabulary(self):
+        """Load vocabulary and IDF values from SQLite database."""
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT word_id, word, idf FROM vocabulary")
+            rows = cursor.fetchall()
+            vocab_dict = {}
+            idf_dict = {}
+            for w_id, word, idf in rows:
+                vocab_dict[word] = w_id
+                idf_dict[w_id] = idf
+            return vocab_dict, idf_dict
 
     def set_cache(self, key_hash, json_val, ttl_seconds=86400):
         """Set a JSON value in the cache table with a given TTL."""
