@@ -1,53 +1,55 @@
-# Support Triage Agent: Setup & Run Instructions
+# Multi-Domain Triage Support Agent
 
-This folder contains the source code for the automated support triage agent.
-
----
-
-## 🚀 Setup Instructions
-
-1. **Verify Environment Variables**:
-   Ensure you have a `.env` file in the root of the workspace. If missing, copy it from `.env.example`:
-   ```bash
-   cp .env.example .env
-   ```
-   Open `.env` and fill in your Groq API Key:
-   ```env
-   GROQ_API_KEY="gsk_your_key_here"
-   ```
-
-2. **Verify Dependencies**:
-   This agent is designed from first principles with **zero heavy package dependencies** to ensure maximum portability, speed, and reliability. It uses standard library modules and the standard `requests` library for HTTP calls.
-   Ensure `requests` is installed in your python environment:
-   ```bash
-   pip install requests
-   ```
+A terminal-based support triage agent designed to accurately classify, search, secure, and respond to support tickets across the **DevPlatform**, **Claude**, and **Visa** ecosystems using a robust, serverless, and multi-agent framework.
 
 ---
 
-## 🏃 Running the Agent
+## 1. Setup & Installation
 
-To process all support tickets and generate the output:
+Ensure you have Python 3.10+ installed.
 
+### A. Clone & Install Dependencies
+From the repository root, install the required packages:
+```bash
+pip install -r requirements.txt
+```
+*(Dependencies are lightweight and zero-dependency focused: `requests` for synchronization, and standard library components for SQLite vector retrieval).*
+
+### B. Environment Configuration
+Copy the sample environment file to `.env`:
+```bash
+cp .env.example .env
+```
+Open `.env` and configure your API credentials. Never hardcode credentials:
+```env
+GROQ_API_KEY="your_groq_api_key_here"
+```
+
+---
+
+## 2. Ingestion & Index Sync (Scraping)
+
+To synchronize the local SQLite database and hybrid RRF index search space with the 790 documents in the `data/` support guides corpus:
+```bash
+python code/core/ingestion/incremental_scraper.py
+```
+*(This parses front-matter, slices sliding-window semantic chunks, extracts and caches global vocabulary IDF weights, and sparse-vector embeds the complete corpus in a matter of seconds, fully offline).*
+
+---
+
+## 3. Running the Support Triage Agent (Reproduction)
+
+To run the agent against `support_tickets/support_tickets.csv` and generate the complete `support_tickets/output.csv` matching the target headers:
 ```bash
 python code/main.py
 ```
-
-### What happens under the hood:
-1. **Index Corpus**: Indexes all 789 markdown files in `data/` in `< 0.3 seconds` using a custom BM25 indexer.
-2. **Read Tickets**: Reads the 89 input tickets from `support_tickets/support_tickets.csv`.
-3. **Concurrent Processing**: Spawns parallel worker threads to process tickets concurrently via Groq Llama-3.3-70b-versatile.
-4. **Safety & Triage Execution**: Applies PII masking, BM25 retrieval, tool prerequisite checks, and adversarial protections.
-5. **Output Generation**: Writes all 89 fully formatted, structured responses to `support_tickets/output.csv` matching the validation schemas.
+*(This triggers a high-performance concurrent multi-threaded execution utilizing 3 workers and auto-validates formatting compliance using `code/validate_output.py` upon completion).*
 
 ---
 
-## 🧪 Validating the Output
+## 4. Validating Output Format
 
-To check the structure and validation compliance of your output:
-
+To manually execute structure validation checking columns, enums, row counts, and JSON formats:
 ```bash
 python code/validate_output.py
 ```
-
-This checks formatting, row counts, headers, and tool call schemas to guarantee the submission is fully evaluable.
