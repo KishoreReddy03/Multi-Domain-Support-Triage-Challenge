@@ -77,8 +77,9 @@ class SupportAgentOrchestrator:
                 state["status"] = "escalated"
                 state["justification"] = f"Post-processing safety violation: {'; '.join(out_result.warnings)}"
                 actions = state.get("actions_taken", [])
-                if not any(a.get("name") == "escalate_to_human" for a in actions):
+                if not any(a.get("action") == "escalate_to_human" or a.get("name") == "escalate_to_human" for a in actions):
                     actions.append({
+                        "action": "escalate_to_human",
                         "name": "escalate_to_human",
                         "parameters": {
                             "priority": "high",
@@ -106,6 +107,7 @@ class SupportAgentOrchestrator:
             state["confidence_score"] = 0.5
             state["source_documents"] = ""
             state["actions_taken"] = [{
+                "action": "escalate_to_human",
                 "name": "escalate_to_human",
                 "parameters": {
                     "priority": "high",
@@ -175,8 +177,9 @@ class SupportAgentOrchestrator:
                 state["status"] = "escalated"
                 state["justification"] = f"Post-processing safety violation: {'; '.join(out_result.warnings)}"
                 actions = state.get("actions_taken", [])
-                if not any(a.get("name") == "escalate_to_human" for a in actions):
+                if not any(a.get("action") == "escalate_to_human" or a.get("name") == "escalate_to_human" for a in actions):
                     actions.append({
+                        "action": "escalate_to_human",
                         "name": "escalate_to_human",
                         "parameters": {
                             "priority": "high",
@@ -198,6 +201,7 @@ class SupportAgentOrchestrator:
             state["justification"] = f"Runtime pipeline error: {str(e)}"
             state["confidence_score"] = 0.5
             state["actions_taken"] = [{
+                "action": "escalate_to_human",
                 "name": "escalate_to_human",
                 "parameters": {
                     "priority": "high",

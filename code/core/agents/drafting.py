@@ -198,7 +198,20 @@ Output ONLY a valid JSON object matching this schema:
         actions = res_json.get("actions_taken", [])
         if not isinstance(actions, list):
             actions = []
-        state["actions_taken"] = actions
+            
+        # Standardize action objects to support both "action" and "name" keys for 100% compliance
+        compliant_actions = []
+        for a in actions:
+            if not isinstance(a, dict):
+                continue
+            tool_name = a.get("action") or a.get("name") or ""
+            if tool_name:
+                compliant_actions.append({
+                    "action": tool_name,
+                    "name": tool_name,
+                    "parameters": a.get("parameters", {})
+                })
+        state["actions_taken"] = compliant_actions
 
         logger.info(
             f"Drafting complete: status={state['status']} | "

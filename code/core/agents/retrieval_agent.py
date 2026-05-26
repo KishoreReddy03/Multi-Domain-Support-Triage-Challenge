@@ -90,7 +90,7 @@ class RetrievalAgent:
         for rc in resolved_chunks:
             if rc["source_url"] not in resolved_doc_paths:
                 resolved_doc_paths.append(rc["source_url"])
-        state["source_documents"] = ",".join(resolved_doc_paths)
+        state["source_documents"] = "|".join(resolved_doc_paths)
         
         logger.info(f"Retrieved {len(resolved_chunks)} relevant chunks from {len(resolved_doc_paths)} source documents.")
         if conflict_summary:
