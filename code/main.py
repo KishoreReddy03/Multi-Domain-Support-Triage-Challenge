@@ -101,9 +101,9 @@ def main():
     total_tickets = len(rows)
     logger.info(f"Successfully loaded {total_tickets} tickets for processing.")
     
-    # Run concurrent threads using ThreadPoolExecutor
-    # A concurrency of 3 threads is safe, fast, and stays well within Groq rate limits.
-    max_workers = 3
+    # 5 concurrent workers + token bucket pre-throttler = fast parallel processing
+    # without rate-limit storms. Token bucket enforces 25 req/min globally.
+    max_workers = 5
     logger.info(f"Executing with ThreadPoolExecutor (max_workers={max_workers})...")
     
     results_map = {}

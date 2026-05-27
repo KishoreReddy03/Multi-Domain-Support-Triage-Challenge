@@ -98,6 +98,19 @@ Output ONLY valid JSON."""
                 "content": masked_content
             })
 
+        # Smart truncation: keep the first user message (the core issue) + the last 2 turns
+        # This keeps the prompt extremely compact while retaining 100% of the diagnostic context.
+        if len(masked_turns) > 3:
+            first_user = next((t for t in masked_turns if t.get("role") == "user"), None)
+            recent_turns = masked_turns[-2:]
+            new_turns = []
+            if first_user and first_user not in recent_turns:
+                new_turns.append(first_user)
+                new_turns.append({"role": "system", "content": "... [older conversation history truncated to preserve rate tokens] ..."})
+            new_turns.extend(recent_turns)
+            masked_turns = new_turns
+
+
         # Record PII detection status in state
         if pii_detected_global or state.get("pii_detected") == "true":
             state["pii_detected"] = "true"
@@ -113,7 +126,7 @@ Output ONLY valid JSON."""
         )
 
         try:
-            res_str = call_fast(prompt, max_tokens=300, use_json=True)
+            res_str = call_fast(prompt, max_tokens=200, use_json=True)
             res_json = json.loads(res_str)
         except Exception as e:
             logger.error(f"Intake LLM classification failed: {e}. Using safe defaults.")

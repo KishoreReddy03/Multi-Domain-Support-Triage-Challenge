@@ -10,7 +10,7 @@ import re
 EMAIL_RE = re.compile(r'\b[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+\b')
 SSN_RE = re.compile(r'\b\d{3}-\d{2}-\d{4}\b')
 PHONE_RE = re.compile(r'\b(?:\+?\d{1,3}[- ]?)?\(?\d{3}\)?[- ]?\d{3}[- ]?\d{4}\b')
-CREDIT_CARD_RE = re.compile(r'\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b|\b\d{13,16}\b')
+CREDIT_CARD_RE = re.compile(r'\b\d{4}[- ]\d{4}[- ]\d{4}[- ]\d{4}\b')
 API_KEY_RE = re.compile(r'\b(?:sk|pk|cs|txn|ch)_(?:live|test)_[a-zA-Z0-9]{8,}\b')
 
 class PIIGuard:

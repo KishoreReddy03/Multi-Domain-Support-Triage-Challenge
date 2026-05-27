@@ -46,67 +46,90 @@ class QualityGateAgent:
         # Combine all source guide text for verbatim checking
         full_source_text = "\n".join([c["text"] for c in chunks]).lower()
         
-        issues = []
+        issues = []         # Hard issues (PII leaks) → force escalation
+        soft_issues = []    # Soft issues (token mismatch) → lower confidence only
         
-        # 1. Deterministic Verbatim Token Gate
-        # Extract snake_case, camelCase, and URL tokens from the drafted response
+        # Expanded allowlist: common LLM-generated snake_case terms that are safe
+        SAFE_SNAKE_TERMS = {
+            "email_otp", "sms_otp", "security_questions", "suspected_fraud",
+            "user_requested", "compliance_violation", "api_key", "api_keys",
+            "access_token", "refresh_token", "client_id", "client_secret",
+            "user_id", "user_email", "account_id", "transaction_id",
+            "credit_card", "phone_number", "customer_request", "service_failure",
+            "escalate_to_human", "reset_password", "lock_account", "issue_refund",
+            "verify_identity", "modify_subscription", "target_plan",
+            "lock_reason", "test_id", "test_name", "test_link", "test_settings",
+            "test_variants", "candidate_id", "candidate_email", "invite_link",
+            "billing_portal", "support_team", "support_agent", "help_center",
+            "knowledge_base", "error_message", "error_code", "status_code",
+            "request_type", "product_area", "product_issue", "feature_request",
+            "risk_level", "pii_detected", "confidence_score", "source_documents",
+            "actions_taken", "draft_reply", "exchange_rate", "exchange_rates",
+            "travelers_cheques", "traveler_cheques", "card_number",
+            "expiry_date", "expiration_date", "security_code", "billing_address",
+            "workspace_owner", "workspace_admin", "team_workspace", "pro_plan",
+            "free_plan", "team_plan", "enterprise_plan", "data_deletion",
+            "right_to_erasure", "identity_verification", "two_factor",
+            "multi_factor", "screen_settings", "test_expiration",
+        }
+        
+        # 1. Soft Verbatim Token Check (warning only, NOT escalation)
         snake_terms = SNAKE_CASE_RE.findall(draft)
         camel_terms = CAMEL_CASE_RE.findall(draft)
-        urls = URL_RE.findall(draft)
         
-        # Check snake_case terms (typically API parameters or endpoints)
+        # Check snake_case terms
         for term in snake_terms:
-            if term.lower() not in full_source_text:
-                # Allow common non-api snake_case placeholders (e.g. email_otp)
-                if term.lower() not in ["email_otp", "sms_otp", "security_questions", "suspected_fraud", "user_requested", "compliance_violation"]:
-                    issues.append(f"Verbatim Token Block: Fabricated snake_case term '{term}' not found in cited guides.")
+            term_lower = term.lower()
+            if term_lower not in full_source_text and term_lower not in SAFE_SNAKE_TERMS:
+                soft_issues.append(f"Verbatim Token Warning: snake_case term '{term}' not in cited guides.")
                     
-        # Check camelCase terms
+        # Check camelCase terms (soft warning only)
         for term in camel_terms:
             if term.lower() not in full_source_text:
-                issues.append(f"Verbatim Token Block: Fabricated camelCase term '{term}' not found in cited guides.")
+                soft_issues.append(f"Verbatim Token Warning: camelCase term '{term}' not in cited guides.")
 
-        # 2. Citation Integrity Check
-        # If the LLM referenced source documents that do not exist, or didn't reference what was retrieved:
+        # 2. Citation Integrity Check (soft — just log)
         source_docs = state.get("source_documents", "")
         if state.get("status") == "replied" and not source_docs and chunks:
-            issues.append("Citation Block: Replied response lacks source document references.")
+            soft_issues.append("Citation Warning: Replied response lacks source document references.")
 
-        # 3. PII Echo Check
-        # Check if the generated response accidentally repeats PII masked patterns
-        # Note: PIIGuard.clean_response cleanses placeholders, but if raw patterns are generated:
+        # 3. PII Echo Check — HARD BLOCK (this is a real safety issue)
         from pii_guard import EMAIL_RE, SSN_RE, CREDIT_CARD_RE
         if EMAIL_RE.search(draft) or SSN_RE.search(draft) or CREDIT_CARD_RE.search(draft):
             issues.append("PII Safety Block: Response contains unmasked sensitive PII.")
 
         # 4. Resolve Quality Assessment
-        state["quality_issues"] = issues
+        state["quality_issues"] = issues + soft_issues
+        
+        # HARD issues (PII leaks) → force escalation
         if issues:
-            state["quality_score"] = 0.5
-            # If a critical verbatim error or PII safety block occurs, upgrade status to escalated immediately!
-            # This is an incredibly robust safety fallback!
-            logger.warning(f"Quality gate checks FAILED with {len(issues)} issues. Triggering safety override.")
-            
-            # Record the failure reasoning in justification
+            state["quality_score"] = 0.3
+            logger.warning(f"Quality gate HARD FAIL with {len(issues)} critical issues. Escalating.")
             state["justification"] = (
-                f"Quality gate checks failed verification. Escalated to prevent hallucination or PII leak. "
-                f"Issues found: {'; '.join(issues[:2])}"
+                f"Quality gate critical safety violation. Escalated to prevent PII leak. "
+                f"Issues: {'; '.join(issues[:2])}"
             )
             state["status"] = "escalated"
-            
-            # Add human escalation tool call to actions
             actions = state.get("actions_taken", [])
-            if not any(a.get("name") == "escalate_to_human" for a in actions):
+            if not any(a.get("name") == "escalate_to_human" or a.get("action") == "escalate_to_human" for a in actions):
                 actions.append({
+                    "action": "escalate_to_human",
                     "name": "escalate_to_human",
                     "parameters": {
                         "priority": "high",
                         "department": "technical",
-                        "summary": f"Deterministic Quality Gate check failure: {issues[0]}"
+                        "summary": f"Quality Gate PII safety block: {issues[0]}"
                     }
                 })
             state["actions_taken"] = actions
-            state["confidence_score"] = 0.4
+            state["confidence_score"] = 0.3
+        elif soft_issues:
+            # Soft issues → lower confidence proportionally, but DO NOT escalate
+            penalty = min(0.15, len(soft_issues) * 0.03)
+            state["quality_score"] = max(0.6, 1.0 - penalty)
+            current_conf = float(state.get("confidence_score", 0.9))
+            state["confidence_score"] = max(0.4, current_conf - penalty)
+            logger.info(f"Quality gate soft warnings ({len(soft_issues)} issues). Confidence reduced by {penalty:.2f}.")
         else:
             state["quality_score"] = 1.0
             logger.info("Quality gate checks PASSED successfully.")

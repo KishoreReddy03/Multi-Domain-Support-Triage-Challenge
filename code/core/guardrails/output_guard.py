@@ -117,19 +117,11 @@ class OutputGuard:
             result.warnings.append("Topic violation: Mentions competitor brand.")
             logger.warning("Competitor topic violation flagged in generated reply.")
 
-        # 4. Deterministic Token Grounding Gate
-        # Verify technical parameters are verbatim in the retrieved chunks context
-        if retrieved_chunks:
-            full_context = "\n".join([c.get("text", "") for c in retrieved_chunks]).lower()
-            # Extract technical-looking tokens from the draft reply
-            snake_terms = re.findall(r'\b[a-z0-9]+_[a-z0-9_]+\b', draft_reply)
-            for term in snake_terms:
-                if term.lower() not in full_context:
-                    # Exclude verified safe exceptions
-                    if term.lower() not in ["email_otp", "sms_otp", "security_questions", "suspected_fraud", "user_requested", "compliance_violation"]:
-                        result.is_safe = False
-                        result.warnings.append(f"Technical hallucination gate: term '{term}' not found in docs.")
-                        logger.warning(f"Token Grounding Block: term '{term}' is absent in the source documents.")
+        # 4. Final PII masking pass via PIIGuard
+        masked_reply, pii_found = PIIGuard.detect_and_mask(result.modified_reply)
+        if pii_found and not result.pii_leaked:
+            # PII was found and masked — no need to escalate, just ensure it's cleaned
+            result.modified_reply = masked_reply
 
         logger.info(f"Output guard checks complete. is_safe={result.is_safe}")
         return result

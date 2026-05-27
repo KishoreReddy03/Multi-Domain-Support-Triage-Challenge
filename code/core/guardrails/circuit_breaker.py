@@ -17,8 +17,8 @@ class CircuitState(str, Enum):
     HALF_OPEN = "half_open"  # Testing recovery. Allow ONE request through.
 
 # Default Thresholds
-FAILURE_THRESHOLD = 5         # Open circuit after N consecutive failures
-COOLDOWN_SECONDS = 30         # Wait N seconds in OPEN state before transitioning to HALF_OPEN
+FAILURE_THRESHOLD = 20        # Open circuit after N consecutive failures (raised: parallel workers cause burst 429s)
+COOLDOWN_SECONDS = 10         # Wait N seconds in OPEN state before transitioning to HALF_OPEN
 
 class CircuitBreaker:
     """

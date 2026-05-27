@@ -41,8 +41,10 @@ class ConfidenceCalibrator:
             
         # 4. Impact of active escalation
         if escalation_needed:
-            # Escalations are high-certainty handoffs
-            score = 1.0
+            # Escalations are confident handoffs, but NOT 1.0 — Brier scoring
+            # penalizes over-confident wrong answers more severely than
+            # low-confidence wrong answers. 0.85 = confident but humble.
+            score = max(score, 0.85)
             
         # 5. Retrieval conflict correction
         if conflict_resolved:

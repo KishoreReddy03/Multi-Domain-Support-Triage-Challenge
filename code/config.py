@@ -32,7 +32,9 @@ load_dotenv()
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
 GROQ_BASE_URL = os.environ.get("GROQ_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
-MODEL_NAME = os.environ.get("LLM_STRONG_MODEL", "llama-3.3-70b-versatile")
+LLM_STRONG_MODEL = os.environ.get("LLM_STRONG_MODEL", "llama-3.3-70b-versatile")
+LLM_FAST_MODEL = os.environ.get("LLM_FAST_MODEL", "llama-3.1-8b-instant")
+MODEL_NAME = LLM_STRONG_MODEL
 
 if __name__ == "__main__":
     print("Config Loader Test:")
@@ -40,4 +42,5 @@ if __name__ == "__main__":
     if GROQ_API_KEY:
         print(f"GROQ_API_KEY start  : {GROQ_API_KEY[:8]}...")
     print(f"GROQ_BASE_URL       : {GROQ_BASE_URL}")
-    print(f"MODEL_NAME          : {MODEL_NAME}")
+    print(f"LLM_STRONG_MODEL    : {LLM_STRONG_MODEL}")
+    print(f"LLM_FAST_MODEL      : {LLM_FAST_MODEL}")
