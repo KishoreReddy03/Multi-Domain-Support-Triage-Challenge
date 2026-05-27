@@ -101,9 +101,9 @@ def main():
     total_tickets = len(rows)
     logger.info(f"Successfully loaded {total_tickets} tickets for processing.")
     
-    # 5 concurrent workers + token bucket pre-throttler = fast parallel processing
-    # without rate-limit storms. Token bucket enforces 25 req/min globally.
-    max_workers = 5
+    # Load max workers from environment variable (allows local serially paced execution
+    # to guarantee zero rate limit storms on free keys)
+    max_workers = int(os.environ.get("MAX_WORKERS", "5"))
     logger.info(f"Executing with ThreadPoolExecutor (max_workers={max_workers})...")
     
     results_map = {}

@@ -56,8 +56,10 @@ class RetrievalAgent:
         # Execute hybrid search, retrieving top 4 candidate chunks
         try:
             results = self.retriever.retrieve(query, company=company, top_k=4)
-            # Rerank to top 2 chunks (Lexical / CrossEncoder)
-            results = self.reranker.rerank(query, results, top_k=2)
+            # Rerank top chunks: dynamically scale chunk context to fit inside free-tier 6k TPM
+            disable_limiter = os.environ.get("DISABLE_RATE_LIMITER", "false").lower() == "true"
+            top_k_rerank = 2 if disable_limiter else 1
+            results = self.reranker.rerank(query, results, top_k=top_k_rerank)
         except Exception as e:
             logger.error(f"Hybrid retrieval and rerank failed: {e}")
             results = []

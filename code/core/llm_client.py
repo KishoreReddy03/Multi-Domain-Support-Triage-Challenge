@@ -141,8 +141,13 @@ def call_llm_sync(messages, model=STRONG_MODEL, use_json=True, max_tokens=1500, 
                         model = FAST_MODEL
                         _acquire_rate_token(FAST_MODEL)
                         continue
-                # Progressive rate limit backoff: spaces retries dynamically to span the 60s reset window
-                sleep_time = 4.0 * (attempt + 1) + random.uniform(1.0, 3.0)
+                # Adaptive rate limit backoff: spaces retries dynamically to span the 60s reset window.
+                # Parses retry time from Groq error message to sleep exactly as requested.
+                sleep_time = 15.0 + random.uniform(2.0, 5.0)
+                import re as _re
+                match = _re.search(r"try again in (\d+\.?\d*)s", err_msg)
+                if match:
+                    sleep_time = float(match.group(1)) + random.uniform(0.5, 1.5)
                 logger.warning(f"Groq API {response.status_code} (Rate/Token Limit). Waiting {sleep_time:.1f}s then re-acquiring token (attempt {attempt+1}/{max_retries})...")
                 time.sleep(sleep_time)
                 _acquire_rate_token(model)  # Re-acquire token to space properly

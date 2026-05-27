@@ -107,10 +107,13 @@ Output ONLY valid JSON:
 
         turns_str = json.dumps(masked_turns, indent=2)
 
-        # 3. Select 1 Dynamic Few-Shot Example (keep prompt compact for speed)
-        selector = get_few_shot_selector()
-        examples = selector.select(domain=state.get("company", ""), request_type=state.get("request_type", ""))
-        few_shot_str = selector.format_for_prompt(examples[:1])  # Only 1 example to save tokens
+        # 3. Dynamic Few-Shot Examples (skipped locally on free key to prevent 6k TPM exhaustion)
+        disable_limiter = os.environ.get("DISABLE_RATE_LIMITER", "false").lower() == "true"
+        few_shot_str = ""
+        if disable_limiter:
+            selector = get_few_shot_selector()
+            examples = selector.select(domain=state.get("company", ""), request_type=state.get("request_type", ""))
+            few_shot_str = selector.format_for_prompt(examples[:1])  # Only 1 example to save tokens
 
         # 4. Formulate the user prompt containing complete state variables
         user_content = (
