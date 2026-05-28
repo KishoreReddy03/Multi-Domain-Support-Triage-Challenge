@@ -1,4 +1,5 @@
-918dd9c docs: synchronize git_history.txt with frozen vocabulary changes
+aa4750f feat: upgrade incremental sync hashing to SHA-256 to prevent collisions and prompt injection corpus poisoning
+9657793 docs: synchronize git_history.txt with frozen vocabulary changes
 acde395 feat: implement Frozen Vocabulary (Option A) in incremental scraper to prevent embedding shift and determinism risk
 6efde0e Synchronize git history log
 81d8b36 Implement Lexical Company Shield, Strict Citations, and Parallel High-Speed Optimizations

@@ -2,7 +2,7 @@
 """
 MLE Hiring Challenge — Incremental Scraper & Sync Engine
 Synchronizes support files from disk into the SQLite support_corpus.db,
-updating records incrementally by checking file content hashes (MD5).
+updating records incrementally by checking file content hashes (SHA-256).
 """
 
 import sys
@@ -21,9 +21,9 @@ from ingestion.embedder import embedder
 logger = logging.getLogger(__name__)
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 
-def compute_md5(text):
-    """Compute MD5 hash of text content."""
-    return hashlib.md5(text.encode('utf-8')).hexdigest()
+def compute_sha256(text):
+    """Compute SHA-256 hash of text content to prevent collision and prompt injection corpus poisoning attacks."""
+    return hashlib.sha256(text.encode('utf-8')).hexdigest()
 
 class IncrementalSyncEngine:
     def __init__(self, data_dir=None, db_name="support_corpus.db"):
@@ -100,7 +100,7 @@ class IncrementalSyncEngine:
                 with open(path_to_open, "r", encoding="utf-8") as f:
                     text = f.read()
                 
-                disk_hash = compute_md5(text)
+                disk_hash = compute_sha256(text)
                 needs_update = False
                 
                 # Check if document needs update (missing or hash mismatch)
