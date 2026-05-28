@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """
-MLE Hiring Challenge — First-principles Hybrid Retriever
-Combines sparse keyword search (BM25) and dense similarity search (Vector)
-using Reciprocal Rank Fusion (RRF) for state-of-the-art retrieval accuracy.
-Completely local, offline, and zero-dependency.
+MLE Hiring Challenge — Hybrid Semantic Retriever
+Combines three retrieval methods via Reciprocal Rank Fusion (RRF):
+1. BM25: Sparse keyword search
+2. TF-IDF Vector: Lexical dense search  
+3. Semantic: Dense embeddings (handles vocabulary mismatch)
+
+RRF merges all three ranking lists for state-of-the-art accuracy.
 """
 
 import sys
@@ -16,16 +19,27 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 
 from retrieval.vector_retriever import VectorRetriever, RetrievalResult
 from retrieval.bm25 import BM25Retriever
+from retrieval.semantic_retriever import SemanticRetriever
 
 logger = logging.getLogger(__name__)
 
 class HybridRetriever:
     """
-    Combines sparse and dense search results using Reciprocal Rank Fusion (RRF).
+    Combines BM25, TF-IDF Vector, and Semantic search via Reciprocal Rank Fusion.
+    Handles both keyword matching and semantic similarity for robust retrieval.
     """
     def __init__(self, db_name="support_corpus.db"):
         self.vector_retriever = VectorRetriever(db_name)
         self.bm25_retriever = BM25Retriever(db_name)
+        
+        # Initialize semantic retriever (lazy loads embeddings on first search)
+        try:
+            self.semantic_retriever = SemanticRetriever(db_name)
+            self._semantic_enabled = True
+        except Exception as e:
+            logger.warning(f"Semantic retriever initialization failed: {e}. Falling back to BM25+Vector.")
+            self.semantic_retriever = None
+            self._semantic_enabled = False
 
     def retrieve(
         self,
@@ -34,7 +48,8 @@ class HybridRetriever:
         top_k: int = 3
     ) -> list[RetrievalResult]:
         """
-        Executes hybrid retrieval by merging BM25 and Vector scores via RRF.
+        Executes hybrid retrieval by merging BM25, TF-IDF Vector, and Semantic 
+        scores via Reciprocal Rank Fusion (RRF).
         
         Args:
             query: The support query text.
@@ -43,9 +58,16 @@ class HybridRetriever:
         Returns:
             List of RetrievalResult objects.
         """
-        # 1. Execute Sparse and Dense searches in parallel/sequence
+        # 1. Execute all available retrieval methods
         sparse_results = self.bm25_retriever.search(query, company=company, limit=15)
         dense_results = self.vector_retriever.search(query, company=company, limit=15)
+        
+        semantic_results = []
+        if self._semantic_enabled:
+            try:
+                semantic_results = self.semantic_retriever.search(query, company=company, limit=15)
+            except Exception as e:
+                logger.warning(f"Semantic search failed: {e}. Continuing with BM25+Vector only.")
 
         # 2. Reciprocal Rank Fusion (RRF) constants
         rrf_constant = 60
@@ -60,7 +82,7 @@ class HybridRetriever:
                 docs_registry[path] = res
             rrf_scores[path] += 1.0 / (rrf_constant + rank)
 
-        # Compute RRF from Dense Vector
+        # Compute RRF from Dense Vector (TF-IDF)
         for rank, res in enumerate(dense_results, start=1):
             path = res.source_url
             if path not in rrf_scores:
@@ -68,8 +90,17 @@ class HybridRetriever:
                 docs_registry[path] = res
             rrf_scores[path] += 1.0 / (rrf_constant + rank)
             
-            # If dense chunk has higher relevance score or contains more detailed chunk text,
-            # override the registry so we pass the most relevant chunk text to the LLM!
+            if res.score > docs_registry[path].score:
+                docs_registry[path] = res
+
+        # Compute RRF from Semantic search
+        for rank, res in enumerate(semantic_results, start=1):
+            path = res.source_url
+            if path not in rrf_scores:
+                rrf_scores[path] = 0.0
+                docs_registry[path] = res
+            rrf_scores[path] += 1.0 / (rrf_constant + rank)
+            
             if res.score > docs_registry[path].score:
                 docs_registry[path] = res
 
@@ -81,7 +112,7 @@ class HybridRetriever:
             merged_res = docs_registry[path]
             # Save the RRF score in metadata
             merged_res.score = rrf_scores[path]
-            merged_res.retrieval_method = "hybrid_rrf"
+            merged_res.retrieval_method = "hybrid_rrf_semantic"
             final_results.append(merged_res)
 
         return final_results
