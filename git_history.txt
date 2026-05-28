@@ -1,4 +1,5 @@
-970a859 feat: implement transactional write safety for RAG document and chunk indexing to prevent search corruption
+5b1dddb fix: replace fabricated static timestamp fallback in scraper with real filesystem last modified times
+c4f5245 feat: implement transactional write safety for RAG document and chunk indexing to prevent search corruption
 baf7084 feat: eliminate silent try-except recovery failures in ingestion and embedder with detailed error logging
 ef41f7b feat: upgrade incremental sync hashing to SHA-256 to prevent collisions and prompt injection corpus poisoning
 9657793 docs: synchronize git_history.txt with frozen vocabulary changes

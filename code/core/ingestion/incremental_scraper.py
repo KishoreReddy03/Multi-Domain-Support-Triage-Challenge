@@ -114,7 +114,15 @@ class IncrementalSyncEngine:
                 if needs_update:
                     doc_data = MarkdownDocParser.parse_file(abs_path)
                     company = self._infer_company(rel_path)
-                    last_mod = doc_data["frontmatter"].get("last_updated_iso", "2026-05-25T00:00:00Z")
+                    # Retrieve document date from frontmatter, fall back to actual disk file modification time, or epoch if unavailable
+                    last_mod = doc_data["frontmatter"].get("last_updated_iso")
+                    if not last_mod:
+                        try:
+                            mtime = os.path.getmtime(abs_path)
+                            from datetime import datetime, timezone
+                            last_mod = datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z")
+                        except Exception:
+                            last_mod = "1970-01-01T00:00:00Z"
                     
                     doc_metadata = {
                         "path": rel_path,
