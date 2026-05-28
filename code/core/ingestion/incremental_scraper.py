@@ -57,22 +57,28 @@ class IncrementalSyncEngine:
 
                 disk_paths[rel_path] = abs_path
 
-        # Fit the TF-IDF Embedder on all files to build the vocab and IDF metrics
-        logger.info("Extracting corpus vocabulary and training sparse unit vectorizer...")
-        all_texts = []
-        for abs_path in disk_paths.values():
-            try:
-                path_to_open = abs_path
-                if os.name == 'nt' and not path_to_open.startswith('\\\\?\\'):
-                    path_to_open = '\\\\?\\' + os.path.abspath(path_to_open)
-                with open(path_to_open, "r", encoding="utf-8") as f:
-                    all_texts.append(f.read())
-            except Exception:
-                pass
-        
-        embedder.fit(all_texts)
-        embedder.save_to_db()
-        logger.info(f"Embedder trained on {len(all_texts)} files. Vocabulary: {len(embedder.vocab)} terms.")
+        # Check if vocabulary is already persisted in DB (Frozen Vocabulary - Option A)
+        vocab_dict, idf_dict = self.db.load_vocabulary()
+        if vocab_dict:
+            embedder.vocab = vocab_dict
+            embedder.idf = idf_dict
+            logger.info(f"Loaded frozen vocabulary from SQLite database ({len(embedder.vocab)} terms). Skipping fit phase.")
+        else:
+            logger.info("Vocabulary not found in SQLite database. Performing first-time fit...")
+            all_texts = []
+            for abs_path in disk_paths.values():
+                try:
+                    path_to_open = abs_path
+                    if os.name == 'nt' and not path_to_open.startswith('\\\\?\\'):
+                        path_to_open = '\\\\?\\' + os.path.abspath(path_to_open)
+                    with open(path_to_open, "r", encoding="utf-8") as f:
+                        all_texts.append(f.read())
+                except Exception:
+                    pass
+            
+            embedder.fit(all_texts)
+            self.db.save_vocabulary(embedder.vocab, embedder.idf)
+            logger.info(f"Embedder trained on {len(all_texts)} files. Vocabulary: {len(embedder.vocab)} terms saved to SQLite.")
 
         # Gather currently indexed files in SQLite
         db_docs = self.db.get_all_documents()
