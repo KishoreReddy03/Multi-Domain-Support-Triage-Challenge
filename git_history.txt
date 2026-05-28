@@ -1,4 +1,7 @@
-﻿81d8b36 Implement Lexical Company Shield, Strict Citations, and Parallel High-Speed Optimizations
+918dd9c docs: synchronize git_history.txt with frozen vocabulary changes
+acde395 feat: implement Frozen Vocabulary (Option A) in incremental scraper to prevent embedding shift and determinism risk
+6efde0e Synchronize git history log
+81d8b36 Implement Lexical Company Shield, Strict Citations, and Parallel High-Speed Optimizations
 bc75f8b Synchronize git history tracker file
 2aa80d5 Optimize LLM Client: Implement adaptive backoff parsing and dynamic context scaling
 557dc6f Synchronize core multi-agent dual-model routing updates and safety calibrations
