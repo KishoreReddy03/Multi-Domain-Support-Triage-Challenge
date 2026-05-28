@@ -17,6 +17,8 @@ class Chunk:
     title: str
     company: str
     last_modified: str
+    section_header: str = ""
+    breadcrumb: str = ""
 
 class SemanticChunker:
     """
@@ -92,14 +94,14 @@ class SemanticChunker:
             header_text = sec["header"]
             body_text = sec["body"]
             
+            # Prepare clean section header and hierarchical ancestry path (breadcrumb)
+            clean_header = header_text.lstrip("#").strip() if header_text else ""
+            breadcrumb = title
+            if clean_header:
+                breadcrumb = f"{title} > {clean_header}"
+            
             # Prepare structural context prefix (e.g. "[Visa Guide > Chargebacks]")
-            context_prefix = ""
-            if title:
-                context_prefix = f"[{title}"
-                if header_text:
-                    clean_header = header_text.lstrip("#").strip()
-                    context_prefix += f" > {clean_header}"
-                context_prefix += "]\n"
+            context_prefix = f"[{breadcrumb}]\n" if title else ""
 
             # Entire section content including header
             full_section_content = f"{header_text}\n{body_text}".strip() if header_text else body_text
@@ -116,7 +118,9 @@ class SemanticChunker:
                         text=chunk_text,
                         title=title,
                         company=company,
-                        last_modified=last_modified
+                        last_modified=last_modified,
+                        section_header=clean_header,
+                        breadcrumb=breadcrumb
                     ))
             else:
                 # The section is too large and needs splitting by paragraphs to prevent token blowup
@@ -148,7 +152,9 @@ class SemanticChunker:
                                 text=chunk_text,
                                 title=title,
                                 company=company,
-                                last_modified=last_modified
+                                last_modified=last_modified,
+                                section_header=clean_header,
+                                breadcrumb=breadcrumb
                             ))
                         
                         # Handle extremely large single paragraph
@@ -175,7 +181,9 @@ class SemanticChunker:
                                             text=chunk_text,
                                             title=title,
                                             company=company,
-                                            last_modified=last_modified
+                                            last_modified=last_modified,
+                                            section_header=clean_header,
+                                            breadcrumb=breadcrumb
                                         ))
                                     sub_body = sent
                             current_chunk_body = sub_body
@@ -194,7 +202,9 @@ class SemanticChunker:
                         text=chunk_text,
                         title=title,
                         company=company,
-                        last_modified=last_modified
+                        last_modified=last_modified,
+                        section_header=clean_header,
+                        breadcrumb=breadcrumb
                     ))
 
         # Fallback to pure document if no chunks were emitted for some reason
@@ -208,7 +218,9 @@ class SemanticChunker:
                 text=chunk_text,
                 title=title,
                 company=company,
-                last_modified=last_modified
+                last_modified=last_modified,
+                section_header="",
+                breadcrumb=title
             ))
 
         return chunks

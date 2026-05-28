@@ -54,7 +54,7 @@ class IngestionDB:
         os.makedirs(db_dir, exist_ok=True)
         self.db_path = os.path.join(db_dir, db_name)
         self.embedding_version = "tfidf_v3"
-        self.chunking_version = "hierarchical_v3"
+        self.chunking_version = "hierarchical_v4"
         self._init_db()
         self._check_versioning()
 
@@ -161,6 +161,8 @@ class IngestionDB:
                     trust_score REAL,
                     is_poisoned INTEGER,
                     sanitized_text TEXT,
+                    section_header TEXT,
+                    breadcrumb TEXT,
                     FOREIGN KEY(doc_path) REFERENCES documents(path) ON DELETE CASCADE
                 )
             """)
@@ -260,7 +262,7 @@ class IngestionDB:
                 })
             return documents
 
-    def upsert_chunk(self, chunk_id, doc_path, text, vector_dict, trust_score=1.0, is_poisoned=0, sanitized_text=None):
+    def upsert_chunk(self, chunk_id, doc_path, text, vector_dict, trust_score=1.0, is_poisoned=0, sanitized_text=None, section_header="", breadcrumb=""):
         """Register or update a document chunk record with safety metadata and its TF-IDF vector."""
         if sanitized_text is None:
             sanitized_text = text
@@ -268,16 +270,18 @@ class IngestionDB:
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                INSERT INTO chunks (chunk_id, doc_path, text, vector, trust_score, is_poisoned, sanitized_text)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO chunks (chunk_id, doc_path, text, vector, trust_score, is_poisoned, sanitized_text, section_header, breadcrumb)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chunk_id) DO UPDATE SET
                     doc_path = excluded.doc_path,
                     text = excluded.text,
                     vector = excluded.vector,
                     trust_score = excluded.trust_score,
                     is_poisoned = excluded.is_poisoned,
-                    sanitized_text = excluded.sanitized_text
-            """, (chunk_id, doc_path, text, sqlite3.Binary(vec_blob), trust_score, is_poisoned, sanitized_text))
+                    sanitized_text = excluded.sanitized_text,
+                    section_header = excluded.section_header,
+                    breadcrumb = excluded.breadcrumb
+            """, (chunk_id, doc_path, text, sqlite3.Binary(vec_blob), trust_score, is_poisoned, sanitized_text, section_header, breadcrumb))
             conn.commit()
 
     def delete_chunks_by_document(self, doc_path):
@@ -334,13 +338,15 @@ class IngestionDB:
                             sqlite3.Binary(serialize_sparse_vector(c["vector"])),
                             c.get("trust_score", 1.0),
                             c.get("is_poisoned", 0),
-                            c.get("sanitized_text", c["text"])
+                            c.get("sanitized_text", c["text"]),
+                            c.get("section_header", ""),
+                            c.get("breadcrumb", "")
                         )
                         for c in chunks
                     ]
                     cursor.executemany("""
-                        INSERT INTO chunks (chunk_id, doc_path, text, vector, trust_score, is_poisoned, sanitized_text)
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        INSERT INTO chunks (chunk_id, doc_path, text, vector, trust_score, is_poisoned, sanitized_text, section_header, breadcrumb)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """, chunk_data)
                 
                 conn.commit()
@@ -352,7 +358,7 @@ class IngestionDB:
         """Retrieve all chunk records associated with a specific document."""
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT chunk_id, doc_path, text, vector, trust_score, is_poisoned, sanitized_text FROM chunks WHERE doc_path = ?", (doc_path,))
+            cursor.execute("SELECT chunk_id, doc_path, text, vector, trust_score, is_poisoned, sanitized_text, section_header, breadcrumb FROM chunks WHERE doc_path = ?", (doc_path,))
             rows = cursor.fetchall()
             chunks = []
             for row in rows:
@@ -363,7 +369,9 @@ class IngestionDB:
                     "vector": deserialize_sparse_vector(row[3]),
                     "trust_score": row[4],
                     "is_poisoned": row[5],
-                    "sanitized_text": row[6]
+                    "sanitized_text": row[6],
+                    "section_header": row[7],
+                    "breadcrumb": row[8]
                 })
             return chunks
 
@@ -374,7 +382,7 @@ class IngestionDB:
             if company:
                 cursor.execute("""
                     SELECT c.chunk_id, c.doc_path, c.text, c.vector, d.title, d.company, d.last_modified,
-                           c.trust_score, c.is_poisoned, c.sanitized_text
+                           c.trust_score, c.is_poisoned, c.sanitized_text, c.section_header, c.breadcrumb
                     FROM chunks c
                     JOIN documents d ON c.doc_path = d.path
                     WHERE d.company = ?
@@ -382,7 +390,7 @@ class IngestionDB:
             else:
                 cursor.execute("""
                     SELECT c.chunk_id, c.doc_path, c.text, c.vector, d.title, d.company, d.last_modified,
-                           c.trust_score, c.is_poisoned, c.sanitized_text
+                           c.trust_score, c.is_poisoned, c.sanitized_text, c.section_header, c.breadcrumb
                     FROM chunks c
                     JOIN documents d ON c.doc_path = d.path
                 """)
@@ -400,7 +408,9 @@ class IngestionDB:
                     "last_modified": row[6],
                     "trust_score": row[7],
                     "is_poisoned": row[8],
-                    "sanitized_text": row[9]
+                    "sanitized_text": row[9],
+                    "section_header": row[10],
+                    "breadcrumb": row[11]
                 })
             return chunks
 

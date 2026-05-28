@@ -144,6 +144,8 @@ class BM25Retriever:
                     source_type=doc["company"],
                     title=doc["title"],
                     date=doc["last_modified"],
+                    section_header="",
+                    breadcrumb=doc["title"],
                     metadata={
                         "title": doc["title"]
                     },

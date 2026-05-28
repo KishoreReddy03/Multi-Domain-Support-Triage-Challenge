@@ -28,6 +28,8 @@ class RetrievalResult:
     source_type: str  # maps to company
     title: Optional[str] = None
     date: Optional[str] = None
+    section_header: Optional[str] = None
+    breadcrumb: Optional[str] = None
     metadata: dict[str, Any] = field(default_factory=dict)
     retrieval_method: str = "vector"
 
@@ -41,7 +43,9 @@ class RetrievalResult:
                 "url": self.source_url,
                 "title": self.title,
                 "source_type": self.source_type,
-                "date": self.date
+                "date": self.date,
+                "section_header": self.section_header,
+                "breadcrumb": self.breadcrumb
             }
         elif key == "score":
             return self.score
@@ -130,11 +134,15 @@ class VectorRetriever:
                         source_type=c["company"],
                         title=c["title"],
                         date=c["last_modified"],
+                        section_header=c.get("section_header", ""),
+                        breadcrumb=c.get("breadcrumb", ""),
                         metadata={
                             "title": c["title"],
                             "raw_score": score,
                             "trust_score": trust_score,
-                            "is_poisoned": is_poisoned
+                            "is_poisoned": is_poisoned,
+                            "section_header": c.get("section_header", ""),
+                            "breadcrumb": c.get("breadcrumb", "")
                         },
                         retrieval_method="vector"
                     )

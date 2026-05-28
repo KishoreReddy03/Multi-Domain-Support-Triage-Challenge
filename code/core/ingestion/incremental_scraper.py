@@ -190,7 +190,9 @@ class IncrementalSyncEngine:
                             "vector": vec_dict,
                             "trust_score": c_safety["trust_score"],
                             "is_poisoned": c_safety["is_poisoned"],
-                            "sanitized_text": c_safety["sanitized_text"]
+                            "sanitized_text": c_safety["sanitized_text"],
+                            "section_header": c.section_header,
+                            "breadcrumb": c.breadcrumb
                         })
                     
                     # Atomically index document and all chunks inside a single SQLite transaction
