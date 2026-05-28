@@ -85,8 +85,12 @@ class DocumentEmbedder:
 
     def embed_text(self, text: str) -> dict[int, float]:
         """
-        Embed a single text string.
+        Embed a single text string with BM25-style TF saturation.
         Returns a sparse vector: dict of {word_id: weight} normalized to length 1.0.
+        
+        BM25 saturation prevents adversarial keyword repetition:
+        - "refund refund refund..." gets dampened, not amplified
+        - Vocabulary mismatches less exploitable
         """
         if not text:
             return {}
@@ -98,16 +102,22 @@ class DocumentEmbedder:
         if not tokens:
             return {}
 
-        # 1. Compute Term Frequency (TF)
-        tf = Counter(tokens)
+        # 1. Compute Term Frequency (TF) with BM25-style saturation
+        # BM25 uses: TF = (tf * (k1 + 1)) / (tf + k1)
+        # This prevents excessive amplification of repeated terms
+        tf_raw = Counter(tokens)
+        k1 = 1.5  # BM25 saturation parameter (same as BM25Retriever)
         
-        # 2. Compute TF-IDF weights for active words in vocab
+        # 2. Compute TF-IDF weights with saturation
         sparse_vec = {}
-        for token, tf_val in tf.items():
+        for token, tf_val in tf_raw.items():
             if token in self.vocab:
                 w_id = self.vocab[token]
                 idf_val = self.idf[w_id]
-                sparse_vec[w_id] = tf_val * idf_val
+                
+                # BM25-style TF saturation: repeated terms don't blow up the weight
+                tf_saturated = (tf_val * (k1 + 1)) / (tf_val + k1)
+                sparse_vec[w_id] = tf_saturated * idf_val
 
         # 3. Normalize vector to unit length (L2 norm) for direct cosine similarity dot products
         sq_sum = sum(val ** 2 for val in sparse_vec.values())
