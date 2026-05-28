@@ -1,4 +1,5 @@
-cc6f46c feat: enable SQLite WAL mode and implement isolated corpus-version-aware caching
+be9e315 feat: implement database O(log N) indexes and proactive global cache garbage collection
+1413645 feat: enable SQLite WAL mode and implement isolated corpus-version-aware caching
 a413b81 feat: implement high-performance binary BLOB serialization for sparse vectors to eliminate JSON parsing overhead
 3087473 fix: explicitly enable SQLite foreign key constraint enforcement in database connections
 d603647 feat: implement strict, security-aware CorpusValidator to filter empty content, duplicates, and adversarial RAG injections

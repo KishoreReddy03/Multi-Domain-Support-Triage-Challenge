@@ -117,14 +117,14 @@ class IngestionDB:
                 )
             """)
 
-            # Vocabulary table
-            cursor.execute("""
-                CREATE TABLE IF NOT EXISTS vocabulary (
-                    word_id INTEGER PRIMARY KEY,
-                    word TEXT UNIQUE NOT NULL,
-                    idf REAL NOT NULL
-                )
-            """)
+            # Create indexes to speed up retrievals and sweeps (CRITICAL ISSUE #5)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_doc_company ON documents(company)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_chunks_docpath ON chunks(doc_path)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_cache_expiry ON semantic_cache(expiry)")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_vocabulary_word ON vocabulary(word)")
+            
+            # Startup proactive cache cleanup sweep (CRITICAL ISSUE #6)
+            cursor.execute("DELETE FROM semantic_cache WHERE expiry < ?", (int(time.time()),))
             
             conn.commit()
 
@@ -352,6 +352,14 @@ class IngestionDB:
         now = int(time.time())
         with self._get_connection() as conn:
             cursor = conn.cursor()
+            
+            # Proactive global cleanup of all expired cache entries (CRITICAL ISSUE #6)
+            try:
+                cursor.execute("DELETE FROM semantic_cache WHERE expiry < ?", (now,))
+                conn.commit()
+            except Exception:
+                pass
+
             cursor.execute("SELECT value, expiry FROM semantic_cache WHERE key_hash = ?", (key_hash,))
             row = cursor.fetchone()
             if row:
