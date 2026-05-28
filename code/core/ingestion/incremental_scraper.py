@@ -192,7 +192,8 @@ class IncrementalSyncEngine:
                             "is_poisoned": c_safety["is_poisoned"],
                             "sanitized_text": c_safety["sanitized_text"],
                             "section_header": c.section_header,
-                            "breadcrumb": c.breadcrumb
+                            "breadcrumb": c.breadcrumb,
+                            "risk_level": c.risk_level
                         })
                     
                     # Atomically index document and all chunks inside a single SQLite transaction
