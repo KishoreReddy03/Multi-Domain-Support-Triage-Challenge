@@ -30,15 +30,15 @@ _strong_model_exhausted = False
 # Groq llama-3.3-70b-versatile has 12,000 TPM limit. RAG drafting calls are large (~2000-3000 tokens), so limit to 4 req/min to prevent TPM 429s.
 import threading as _threading
 _rate_lock_fast = _threading.Lock()
-_rate_tokens_fast = 5.0
-_rate_max_fast = 15.0
-_rate_refill_fast = 25.0 / 60     # 25 requests per minute for fast model
+_rate_tokens_fast = 10.0
+_rate_max_fast = 20.0
+_rate_refill_fast = 120.0 / 60     # 120 requests per minute for fast model (2 per second)
 _rate_last_fast = time.time()
 
 _rate_lock_strong = _threading.Lock()
-_rate_tokens_strong = 1.0
-_rate_max_strong = 2.0
-_rate_refill_strong = 5.0 / 60     # 5 requests per minute for strong model (~1 request every 12 seconds)
+_rate_tokens_strong = 3.0
+_rate_max_strong = 5.0
+_rate_refill_strong = 30.0 / 60     # 30 requests per minute for strong model (~1 request every 2 seconds)
 _rate_last_strong = time.time()
 
 def _acquire_rate_token(model):
@@ -143,7 +143,7 @@ def call_llm_sync(messages, model=STRONG_MODEL, use_json=True, max_tokens=1500, 
                         continue
                 # Adaptive rate limit backoff: spaces retries dynamically to span the 60s reset window.
                 # Parses retry time from Groq error message to sleep exactly as requested.
-                sleep_time = 15.0 + random.uniform(2.0, 5.0)
+                sleep_time = 3.0 + random.uniform(0.5, 1.5)
                 import re as _re
                 match = _re.search(r"try again in (\d+\.?\d*)s", err_msg)
                 if match:

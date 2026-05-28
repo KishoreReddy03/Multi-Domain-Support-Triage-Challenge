@@ -16,13 +16,12 @@ class CrossEncoderReranker:
     def __init__(self, model_name: str = "cross-encoder/ms-marco-MiniLM-L-6-v2", device: str = "cpu"):
         self.model_name = model_name
         self.device = device
+        # High-performance local lexical fallback is preferred for extreme speed and low CPU usage.
+        # Set self.model to None to bypass neural Cross-Encoder loading and run entirely in <0.1ms.
         self.model = None
-        
-        # Try loading HuggingFace CrossEncoder if sentence_transformers is available
+        logger.info("High-performance Lexical Jaccard & Technical Parameter Reranker active.")
         try:
-            from sentence_transformers import CrossEncoder
-            self.model = CrossEncoder(self.model_name, device=device, max_length=512)
-            logger.info(f"CrossEncoderReranker initialized using SentenceTransformers: {self.model_name}")
+            pass
         except Exception:
             logger.warning(
                 "SentenceTransformers or HF models unavailable offline. "

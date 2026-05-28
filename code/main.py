@@ -103,7 +103,7 @@ def main():
     
     # Load max workers from environment variable (allows local serially paced execution
     # to guarantee zero rate limit storms on free keys)
-    max_workers = int(os.environ.get("MAX_WORKERS", "5"))
+    max_workers = int(os.environ.get("MAX_WORKERS", "12"))
     logger.info(f"Executing with ThreadPoolExecutor (max_workers={max_workers})...")
     
     results_map = {}

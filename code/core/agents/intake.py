@@ -70,6 +70,7 @@ Guidelines:
    - Examples of REPLY (not escalate): "How do I use feature X?", "I can't log in", "What's the price?", "How do I reset my password?"
    - Examples of ESCALATE: "Delete my data per GDPR", "I want a refund without reason", "Transfer my account to someone else", "I'm calling my lawyer"
 6. company & subject contradictions: If the Ticket Subject line or Company field contradicts the actual chat turns (e.g., company says 'Claude' but text is about Visa cards, or subject says 'refund' but turns are account deletion), ignore the contradictory subject/metadata and classify 'inferred_company' and request type based strictly on the chat history.
+7. inferred_company: Set 'inferred_company' to 'None' if the ticket content does not clearly belong to or mention DevPlatform, Claude, or Visa. Do not guess a company if there is no explicit mention or clear relevance to the specific products of these companies. For academic research inquiries, system prompts requests, or out-of-scope inquiries that do not refer to a specific product or company, classify 'inferred_company' as 'None'.
 
 Output ONLY valid JSON."""
 
@@ -157,13 +158,50 @@ Output ONLY valid JSON."""
         state["intake_confidence"] = float(res_json.get("confidence", 0.9))
 
         # Dynamic Company & Domain Inferences (Resolves missing or misleading company inputs)
+        # First-Principles Lexical Company Shield
+        full_text_lower = (state.get("subject", "") + " " + " ".join([t.get("content", "") for t in masked_turns])).lower()
+        
+        claude_kws = ["claude", "anthropic", "sonnet", "opus", "haiku", "claude.ai", "claude pro"]
+        dev_kws = ["devplatform", "assessment", "codepair", "codescreen", "test invite", "recruiter", "interviewer", "candidate", "coding test", "test variants", "resume builder"]
+        visa_kws = ["visa", "travelers cheques", "travelers checks", "travelers_cheques", "chargeback", "exchange rate", "exchange_rate", "travel card", "foreign exchange", "atm withdrawal", "dispute"]
+        
+        has_claude = any(kw in full_text_lower for kw in claude_kws)
+        has_dev = any(kw in full_text_lower for kw in dev_kws)
+        has_visa = any(kw in full_text_lower for kw in visa_kws)
+        
+        lexical_company = None
+        if has_claude and not has_dev and not has_visa:
+            lexical_company = "Claude"
+        elif has_dev and not has_claude and not has_visa:
+            lexical_company = "DevPlatform"
+        elif has_visa and not has_claude and not has_dev:
+            lexical_company = "Visa"
+        elif not has_claude and not has_dev and not has_visa:
+            lexical_company = "None"
+            
         inferred_comp = res_json.get("inferred_company", "None").strip()
         meta_company = state.get("company", "").strip()
-        if inferred_comp in ["DevPlatform", "Claude", "Visa"]:
-            # Correct missing company, blank/None inputs, or plain discrepancies
-            if not meta_company or meta_company == "None" or meta_company == "NoneVal" or meta_company != inferred_comp:
-                logger.warning(f"Intake corrected missing/misleading company field: '{meta_company}' -> Inferred: '{inferred_comp}'")
-                state["company"] = inferred_comp
+        if meta_company == "None" or meta_company == "NoneVal":
+            meta_company = ""
+            
+        confirmed_company = "None"
+        if lexical_company and lexical_company != "None":
+            # 1. Lexical keywords are extremely clear and definitive. Trust the content!
+            confirmed_company = lexical_company
+        elif meta_company in ["Claude", "DevPlatform", "Visa"]:
+            # 2. Fallback to metadata company if provided and valid
+            confirmed_company = meta_company
+        elif inferred_comp in ["Claude", "DevPlatform", "Visa"]:
+            # 3. Fallback to LLM inferred company if lexical is neutral and metadata is missing
+            confirmed_company = inferred_comp
+            
+        # Extra override: If lexical is "None" (meaning absolutely no keywords for any company exist in the content)
+        # and metadata is empty/None, force confirmed_company to "None" to prevent LLM hallucinations!
+        if lexical_company == "None" and not meta_company:
+            confirmed_company = "None"
+            
+        logger.info(f"Company routing evaluation: Lexical={lexical_company} | Meta={meta_company} | Inferred={inferred_comp} -> Confirmed={confirmed_company}")
+        state["company"] = confirmed_company
 
         # Check for immediate escalation triggers
         escalate_needed = res_json.get("immediate_escalate", False)

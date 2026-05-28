@@ -23,7 +23,8 @@ def load_dotenv():
                         k = k.strip()
                         # Remove surrounding quotes if any
                         v = v.strip().strip('"').strip("'")
-                        os.environ[k] = v
+                        if k not in os.environ:
+                            os.environ[k] = v
         except Exception:
             pass
 

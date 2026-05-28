@@ -84,17 +84,31 @@ class RetrievalAgent:
         from retrieval.conflict_resolver import RetrievalConflictResolver
         resolved_chunks, conflict_summary = RetrievalConflictResolver.resolve_conflicts(retrieved_chunks, query)
         
-        state["retrieved_chunks"] = resolved_chunks
-        state["conflict_notes"] = conflict_summary
-        
-        # Keep source_documents matched to resolved chunks
+        # Keep source_documents matched to resolved chunks & confirmed company
+        filtered_chunks = []
         resolved_doc_paths = []
         for rc in resolved_chunks:
-            if rc["source_url"] not in resolved_doc_paths:
-                resolved_doc_paths.append(rc["source_url"])
+            source_url = rc["source_url"]
+            # Enforce that the document path strictly matches the confirmed company!
+            if company == "Claude" and "data/claude/" not in source_url:
+                continue
+            if company == "DevPlatform" and "data/devplatform/" not in source_url:
+                continue
+            if company == "Visa" and "data/visa/" not in source_url:
+                continue
+            if company not in ["Claude", "DevPlatform", "Visa"]:
+                # If company is not one of our confirmed product companies, do not cite any source documents!
+                continue
+                
+            filtered_chunks.append(rc)
+            if source_url not in resolved_doc_paths:
+                resolved_doc_paths.append(source_url)
+                
+        state["retrieved_chunks"] = filtered_chunks
+        state["conflict_notes"] = conflict_summary
         state["source_documents"] = "|".join(resolved_doc_paths)
         
-        logger.info(f"Retrieved {len(resolved_chunks)} relevant chunks from {len(resolved_doc_paths)} source documents.")
+        logger.info(f"Retrieved {len(filtered_chunks)} relevant chunks from {len(resolved_doc_paths)} source documents.")
         if conflict_summary:
             logger.info("Retrieval Conflict Resolver resolved discrepancies between sources.")
         return state
