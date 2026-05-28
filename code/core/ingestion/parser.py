@@ -2,17 +2,28 @@
 """
 MLE Hiring Challenge — First-principles Markdown Parser
 Parses Jekyll-style metadata frontmatter and cleanses markdown bodies.
+Supports multilingual tokenization (CJK, Arabic, Indic, etc.)
 """
 
 import os
 import re
 
-# Stopwords to filter out during tokenization
+try:
+    import regex  # Unicode-aware regex (supports \p{L}, \p{N}, etc.)
+except ImportError:
+    regex = None
+
+# Stopwords to filter out during tokenization (English + common CJK)
 STOPWORDS = {
+    # English
     "the", "a", "an", "and", "or", "but", "if", "then", "of", "to", "in", "on", "at", "for",
     "with", "is", "was", "were", "be", "been", "being", "have", "has", "had", "do", "does",
     "did", "this", "that", "these", "those", "my", "your", "his", "her", "its", "our", "their",
-    "me", "you", "him", "them", "us", "i", "we", "he", "she", "it", "they"
+    "me", "you", "him", "them", "us", "i", "we", "he", "she", "it", "they",
+    # Common Chinese stopwords (pinyin romanization)
+    "的", "一", "是", "在", "不", "了", "有", "和", "人", "这", "中", "大", "为", "上", "个", "国",
+    # Common Japanese stopwords
+    "の", "に", "は", "を", "た", "が", "で", "て", "と", "し", "も", "ない", "から",
 }
 
 def clean_text(text):
@@ -28,11 +39,27 @@ def clean_text(text):
     return cleaned.strip()
 
 def tokenize(text):
-    """Clean and extract key alphanumeric terms."""
+    """
+    Clean and extract terms, including CJK (Chinese, Japanese, Korean), 
+    Arabic, Indic, and other non-Latin scripts.
+    
+    Uses Unicode-aware regex if available, falls back to ASCII-only for compatibility.
+    """
     if not text:
         return []
     cleaned = clean_text(text)
-    words = re.findall(r'[a-zA-Z0-9]+', cleaned)
+    
+    try:
+        if regex is not None:
+            # Unicode-aware: \p{L} = any letter (includes CJK), \p{N} = any digit
+            words = regex.findall(r'[\p{L}\p{N}]+', cleaned)
+        else:
+            # Fallback to ASCII-only (backward compatible)
+            words = re.findall(r'[a-zA-Z0-9]+', cleaned)
+    except Exception:
+        # Fallback to ASCII if regex fails
+        words = re.findall(r'[a-zA-Z0-9]+', cleaned)
+    
     return [w for w in words if w not in STOPWORDS and len(w) > 1]
 
 class CorpusValidator:

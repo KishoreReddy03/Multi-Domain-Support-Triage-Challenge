@@ -32,12 +32,19 @@ class DocumentEmbedder:
     """
     First-principles TF-IDF document embedder.
     Converts chunk texts into unit-length normalized sparse numerical vectors.
+    
+    Features:
+    - Frozen vocabulary after initial fit (prevents drift)
+    - OOV handling via character n-grams
+    - Confidence tracking
     """
     def __init__(self):
         self.vocab = {}      # maps word -> word_id
         self.idf = {}        # maps word_id -> idf_value
         self.doc_count = 0
         self.df = Counter()   # document frequency per word
+        self.vocab_frozen = False  # NEW: Prevent vocabulary drift (Issue #8)
+        self._last_oov_ratio = 0.0  # NEW: Track OOV for confidence (Issue #10)
 
     def load_from_db(self, db_name="support_corpus.db"):
         """Load vocabulary and IDF weights from SQLite."""
@@ -65,12 +72,19 @@ class DocumentEmbedder:
     def fit(self, texts: list[str]):
         """Build vocabulary and compute inverse document frequency (IDF).
         
+        ISSUE #8 FIX: Freeze vocabulary after initial fit to prevent drift.
+        
         Includes vocabulary pruning to remove:
         - Rare/noisy tokens (appear in <2% of documents)
         - Adversarial injection keywords
         - Suspicious patterns (random hashes, anomalies)
         """
         if not texts:
+            return
+        
+        # ISSUE #8: Check if vocabulary already fitted (prevent drift)
+        if self.vocab_frozen:
+            logger.info("Vocabulary already fitted and frozen. Skipping fit() to preserve determinism.")
             return
         
         self.doc_count = len(texts)
@@ -136,6 +150,10 @@ class DocumentEmbedder:
             df_val = self.df[w_id]
             # Standard smoothed IDF equation
             self.idf[w_id] = math.log(1.0 + (self.doc_count - df_val + 0.5) / (df_val + 0.5))
+        
+        # ISSUE #8: Mark vocabulary as frozen (prevent drift on future calls)
+        self.vocab_frozen = True
+        logger.info(f"Vocabulary frozen with {len(self.vocab)} tokens. Determinism guaranteed.")
 
     @staticmethod
     def _is_suspicious_token(token: str) -> bool:
@@ -164,40 +182,82 @@ class DocumentEmbedder:
     def embed_text(self, text: str) -> dict[int, float]:
         """
         Embed a single text string with BM25-style TF saturation.
+        
+        ISSUE #9 FIX: OOV handling via character n-gram fallback.
+        
         Returns a sparse vector: dict of {word_id: weight} normalized to length 1.0.
-        
-        BM25 saturation prevents adversarial keyword repetition:
-        - "refund refund refund..." gets dampened, not amplified
-        - Vocabulary mismatches less exploitable
         """
-        if not text:
-            return {}
-
-        if not self.vocab:
-            self.load_from_db()
-
         tokens = tokenize(text)
-        if not tokens:
-            return {}
-
-        # 1. Compute Term Frequency (TF) with BM25-style saturation
-        # BM25 uses: TF = (tf * (k1 + 1)) / (tf + k1)
-        # This prevents excessive amplification of repeated terms
-        tf_raw = Counter(tokens)
-        k1 = 1.5  # BM25 saturation parameter (same as BM25Retriever)
+        vector = {}
+        oov_count = 0
         
-        # 2. Compute TF-IDF weights with saturation
-        sparse_vec = {}
-        for token, tf_val in tf_raw.items():
+        for token in tokens:
             if token in self.vocab:
+                # In-vocabulary: use word vector
                 w_id = self.vocab[token]
-                idf_val = self.idf[w_id]
-                
-                # BM25-style TF saturation: repeated terms don't blow up the weight
-                tf_saturated = (tf_val * (k1 + 1)) / (tf_val + k1)
-                sparse_vec[w_id] = tf_saturated * idf_val
-
-        # 3. Normalize vector to unit length (L2 norm) for direct cosine similarity dot products
+                vector[w_id] = vector.get(w_id, 0) + 1
+            else:
+                # OOV: use character n-gram fallback (Issue #9)
+                for ngram in self._get_oov_fallback_features(token):
+                    if ngram in self.vocab:
+                        w_id = self.vocab[ngram]
+                        vector[w_id] = vector.get(w_id, 0) + 0.5  # Lower weight for fallback
+                oov_count += 1
+        
+        # Apply BM25-style saturation to TF weights
+        k1 = 1.5
+        for w_id in vector:
+            tf = vector[w_id]
+            # Sublinear saturation: prevents keyword stuffing attacks
+            saturated_tf = (tf * (k1 + 1)) / (tf + k1)
+            vector[w_id] = saturated_tf * self.idf.get(w_id, 1.0)
+        
+        # Track OOV ratio for confidence estimation (Issue #10)
+        self._last_oov_ratio = oov_count / len(tokens) if tokens else 0.0
+        
+        return self._normalize_vector(vector)
+    
+    @staticmethod
+    def _get_oov_fallback_features(token: str) -> list[str]:
+        """
+        Generate character 3-grams for OOV terms (Issue #9).
+        
+        Example: "refund" → ["ref", "efu", "fun", "und"]
+        This allows similar words to partially match even if new.
+        """
+        if len(token) < 3:
+            return []
+        return [token[i:i+3] for i in range(len(token) - 2)]
+    
+    def embed_text_with_confidence(self, text: str) -> tuple[dict, float]:
+        """
+        Embed text and return confidence based on OOV ratio (Issue #10).
+        
+        Lower confidence when many unknown terms → signal for escalation.
+        """
+        embedding = self.embed_text(text)
+        oov_ratio = self._last_oov_ratio
+        
+        # Confidence penalized by OOV rate
+        # 0% OOV → 1.0 confidence
+        # 50% OOV → 0.85 confidence
+        # 100% OOV → 0.7 confidence
+        confidence = 1.0 - 0.3 * oov_ratio
+        
+        return embedding, confidence
+    
+    @staticmethod
+    def _normalize_vector(vector: dict) -> dict:
+        """Normalize sparse vector to unit length (L2 norm)."""
+        if not vector:
+            return {}
+        
+        sq_sum = sum(val ** 2 for val in vector.values())
+        if sq_sum == 0:
+            return vector
+        
+        norm = math.sqrt(sq_sum)
+        return {w_id: val / norm for w_id, val in vector.items()}
         sq_sum = sum(val ** 2 for val in sparse_vec.values())
         if sq_sum > 0.0:
             norm = math.sqrt(sq_sum)
