@@ -40,8 +40,8 @@ class DocumentEmbedder:
             if vocab:
                 self.vocab = vocab
                 self.idf = idf
-        except Exception:
-            pass
+        except Exception as e:
+            logger.error(f"Failed to load vocabulary from database {db_name}: {e}")
 
     def save_to_db(self, db_name="support_corpus.db"):
         """Save vocabulary and IDF weights to SQLite."""
@@ -51,8 +51,8 @@ class DocumentEmbedder:
             from ingestion.database import IngestionDB
             db = IngestionDB(db_name)
             db.save_vocabulary(self.vocab, self.idf)
-        except Exception:
-            pass
+        except Exception as e:
+            logger.error(f"Failed to save vocabulary to database {db_name}: {e}")
 
     def fit(self, texts: list[str]):
         """Build vocabulary and compute inverse document frequency (IDF)."""

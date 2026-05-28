@@ -73,8 +73,8 @@ class IncrementalSyncEngine:
                         path_to_open = '\\\\?\\' + os.path.abspath(path_to_open)
                     with open(path_to_open, "r", encoding="utf-8") as f:
                         all_texts.append(f.read())
-                except Exception:
-                    pass
+                except Exception as e:
+                    logger.warning(f"Skipping file read for vocabulary training due to error at {abs_path}: {e}")
             
             embedder.fit(all_texts)
             self.db.save_vocabulary(embedder.vocab, embedder.idf)
