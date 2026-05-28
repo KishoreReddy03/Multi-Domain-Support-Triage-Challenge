@@ -171,7 +171,7 @@ class IncrementalSyncEngine:
                     chunks = chunker.chunk_document({
                         "path": rel_path,
                         "title": doc_data["title"],
-                        "content": doc_data["content"],
+                        "content": safety_analysis["sanitized_text"],
                         "company": company,
                         "last_modified": last_mod
                     })
