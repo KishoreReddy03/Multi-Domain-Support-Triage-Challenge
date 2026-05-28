@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 MLE Hiring Challenge — First-principles Semantic Chunker
-Intelligently chunks support guides into manageable sliding-window blocks
-to ensure high retrieval density and keep LLM context scopes highly focused.
+Intelligently segments support guides into semantically-coherent, hierarchical,
+and header-aware units instead of naive character sliding windows.
 """
 
 import hashlib
@@ -20,27 +20,30 @@ class Chunk:
 
 class SemanticChunker:
     """
-    Intelligent sliding-window chunking for Multi-Domain support documentation.
+    First-principles Hierarchical, Header-aware, and Semantic-section Chunker.
+    Preserves logical document structure (headers, procedures, warnings, and lists)
+    to eliminate noisy retrieval, semantic mixing, and policy confusion.
     """
-    def __init__(self, chunk_size: int = 1000, chunk_overlap: int = 150):
+    def __init__(self, chunk_size: int = 1200, chunk_overlap: int = 200):
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
 
-    def _generate_id(self, doc_path: str, text: str) -> str:
-        """Deterministic ID based on document path and chunk text."""
-        return hashlib.sha256(f"{doc_path}:{text}".encode('utf-8')).hexdigest()
+    def _generate_id(self, doc_path: str, text: str, idx: int) -> str:
+        """Deterministic ID based on document path, chunk text, and sequential index."""
+        return hashlib.sha256(f"{doc_path}:{text}:{idx}".encode('utf-8')).hexdigest()
 
     def chunk_document(self, doc: dict) -> list[Chunk]:
         """
-        Splits a document dict into overlapping Chunks.
+        Splits a document dict into semantically-coherent, header-aware Chunks.
         
         Args:
             doc: dict containing 'path', 'title', 'content', 'company', 'last_modified'
         Returns:
             list of Chunk dataclass instances
         """
-        text = doc.get("content", "").strip()
-        if not text:
+        import re
+        content = doc.get("content", "").strip()
+        if not content:
             return []
 
         doc_path = doc.get("path", "unknown")
@@ -48,47 +51,165 @@ class SemanticChunker:
         company = doc.get("company", "Unknown")
         last_modified = doc.get("last_modified", "")
 
-        chunks = []
+        # 1. Parse document hierarchical structure by splitting on markdown headers
+        # Matches #, ##, ###, ####, #####, ###### at start of string or after a newline
+        header_pattern = re.compile(r'(^|\n)(?=#{1,6}\s+)')
+        parts = header_pattern.split(content)
         
-        # If the document is small, treat it as a single chunk
-        if len(text) <= self.chunk_size:
-            chunk_id = self._generate_id(doc_path, text)
-            return [Chunk(
+        # Clean parts and build section list
+        raw_sections = []
+        
+        # Re-assemble split parts
+        i = 0
+        while i < len(parts):
+            part = parts[i].strip()
+            if not part:
+                i += 1
+                continue
+            
+            # If part starts with a header, extract the header line and the body
+            if part.startswith("#"):
+                lines = part.split("\n", 1)
+                header_line = lines[0].strip()
+                body = lines[1].strip() if len(lines) > 1 else ""
+                raw_sections.append({
+                    "header": header_line,
+                    "body": body
+                })
+            else:
+                # Part has no header (likely text before the first header)
+                raw_sections.append({
+                    "header": "",
+                    "body": part
+                })
+            i += 1
+
+        chunks = []
+        chunk_idx = 0
+        
+        # 2. Iterate and split sections that exceed self.chunk_size, keeping hierarchical context
+        for sec in raw_sections:
+            header_text = sec["header"]
+            body_text = sec["body"]
+            
+            # Prepare structural context prefix (e.g. "[Visa Guide > Chargebacks]")
+            context_prefix = ""
+            if title:
+                context_prefix = f"[{title}"
+                if header_text:
+                    clean_header = header_text.lstrip("#").strip()
+                    context_prefix += f" > {clean_header}"
+                context_prefix += "]\n"
+
+            # Entire section content including header
+            full_section_content = f"{header_text}\n{body_text}".strip() if header_text else body_text
+            
+            # If the entire section fits, keep it intact to preserve absolute cohesion
+            if len(context_prefix) + len(full_section_content) <= self.chunk_size:
+                chunk_text = f"{context_prefix}{full_section_content}".strip()
+                if len(chunk_text) > 20:
+                    chunk_id = self._generate_id(doc_path, chunk_text, chunk_idx)
+                    chunk_idx += 1
+                    chunks.append(Chunk(
+                        chunk_id=chunk_id,
+                        doc_path=doc_path,
+                        text=chunk_text,
+                        title=title,
+                        company=company,
+                        last_modified=last_modified
+                    ))
+            else:
+                # The section is too large and needs splitting by paragraphs to prevent token blowup
+                paragraphs = re.split(r'\n\n+', body_text)
+                
+                current_chunk_body = ""
+                for para in paragraphs:
+                    para = para.strip()
+                    if not para:
+                        continue
+                    
+                    # Test if adding this paragraph would exceed the chunk size
+                    current_len = len(context_prefix) + len(header_text) + len(current_chunk_body) + len(para) + 2
+                    if current_len <= self.chunk_size:
+                        if current_chunk_body:
+                            current_chunk_body += "\n\n" + para
+                        else:
+                            current_chunk_body = para
+                    else:
+                        # Emit current chunk
+                        if current_chunk_body:
+                            chunk_body = f"{header_text}\n{current_chunk_body}".strip() if header_text else current_chunk_body
+                            chunk_text = f"{context_prefix}{chunk_body}".strip()
+                            chunk_id = self._generate_id(doc_path, chunk_text, chunk_idx)
+                            chunk_idx += 1
+                            chunks.append(Chunk(
+                                chunk_id=chunk_id,
+                                doc_path=doc_path,
+                                text=chunk_text,
+                                title=title,
+                                company=company,
+                                last_modified=last_modified
+                            ))
+                        
+                        # Handle extremely large single paragraph
+                        if len(context_prefix) + len(header_text) + len(para) > self.chunk_size:
+                            # Split by sentences
+                            sentences = re.split(r'(?<=[.!?])\s+', para)
+                            sub_body = ""
+                            for sent in sentences:
+                                if len(context_prefix) + len(header_text) + len(sub_body) + len(sent) <= self.chunk_size:
+                                    if sub_body:
+                                        sub_body += " " + sent
+                                    else:
+                                        sub_body = sent
+                                else:
+                                    # Emit sub paragraph chunk
+                                    if sub_body:
+                                        chunk_body = f"{header_text}\n{sub_body}".strip() if header_text else sub_body
+                                        chunk_text = f"{context_prefix}{chunk_body}".strip()
+                                        chunk_id = self._generate_id(doc_path, chunk_text, chunk_idx)
+                                        chunk_idx += 1
+                                        chunks.append(Chunk(
+                                            chunk_id=chunk_id,
+                                            doc_path=doc_path,
+                                            text=chunk_text,
+                                            title=title,
+                                            company=company,
+                                            last_modified=last_modified
+                                        ))
+                                    sub_body = sent
+                            current_chunk_body = sub_body
+                        else:
+                            current_chunk_body = para
+
+                # Emit final leftover block
+                if current_chunk_body:
+                    chunk_body = f"{header_text}\n{current_chunk_body}".strip() if header_text else current_chunk_body
+                    chunk_text = f"{context_prefix}{chunk_body}".strip()
+                    chunk_id = self._generate_id(doc_path, chunk_text, chunk_idx)
+                    chunk_idx += 1
+                    chunks.append(Chunk(
+                        chunk_id=chunk_id,
+                        doc_path=doc_path,
+                        text=chunk_text,
+                        title=title,
+                        company=company,
+                        last_modified=last_modified
+                    ))
+
+        # Fallback to pure document if no chunks were emitted for some reason
+        if not chunks:
+            chunk_text = f"[{title}]\n{content}".strip()
+            chunk_id = self._generate_id(doc_path, chunk_text, chunk_idx)
+            chunk_idx += 1
+            chunks.append(Chunk(
                 chunk_id=chunk_id,
                 doc_path=doc_path,
-                text=text,
+                text=chunk_text,
                 title=title,
                 company=company,
                 last_modified=last_modified
-            )]
-
-        # Sliding window chunking
-        start = 0
-        while start < len(text):
-            end = start + self.chunk_size
-            
-            # Avoid cutting off mid-word by rolling back slightly if possible
-            if end < len(text):
-                # Look for last space or newline in the final 30 chars
-                fallback_boundary = text[end-30:end]
-                space_match = list(re_find_spaces := [i for i, c in enumerate(fallback_boundary) if c in (' ', '\n')])
-                if space_match:
-                    end = end - 30 + space_match[-1]
-
-            chunk_text = text[start:end].strip()
-            if len(chunk_text) > 20:  # Ignore tiny leftover fragment chunks
-                chunk_id = self._generate_id(doc_path, chunk_text)
-                chunks.append(Chunk(
-                    chunk_id=chunk_id,
-                    doc_path=doc_path,
-                    text=chunk_text,
-                    title=title,
-                    company=company,
-                    last_modified=last_modified
-                ))
-            
-            # Advance window
-            start += self.chunk_size - self.chunk_overlap
+            ))
 
         return chunks
 

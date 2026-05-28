@@ -54,7 +54,7 @@ class IngestionDB:
         os.makedirs(db_dir, exist_ok=True)
         self.db_path = os.path.join(db_dir, db_name)
         self.embedding_version = "tfidf_v2"
-        self.chunking_version = "sliding_v2"
+        self.chunking_version = "hierarchical_v3"
         self._init_db()
         self._check_versioning()
 
