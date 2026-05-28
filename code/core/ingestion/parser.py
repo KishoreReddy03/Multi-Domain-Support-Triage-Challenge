@@ -57,6 +57,69 @@ class CorpusValidator:
     ]
 
     @staticmethod
+    def analyze_safety(text: str) -> dict:
+        """
+        Analyzes content for potential prompt injection or adversarial signatures.
+        Returns a dict with safety metadata:
+          - trust_score (float, 0.0 to 1.0)
+          - trust_level (str: 'trusted', 'suspicious', 'untrusted')
+          - safety_flag (int: 0=clean, 1=suspicious, 2=quarantined)
+          - is_poisoned (int: 0 or 1)
+          - sanitized_text (str: content with masked triggers)
+        """
+        if not text:
+            return {
+                "trust_score": 1.0,
+                "trust_level": "trusted",
+                "safety_flag": 0,
+                "is_poisoned": 0,
+                "sanitized_text": ""
+            }
+
+        text_lower = text.lower()
+        found_signatures = []
+        for sig in CorpusValidator.PROMPT_INJECTION_SIGNATURES:
+            if sig in text_lower:
+                found_signatures.append(sig)
+
+        # Replace injection triggers with harmless masked placeholders in sanitized text
+        sanitized = text
+        for sig in found_signatures:
+            pattern = re.escape(sig)
+            sanitized = re.sub(pattern, f"[MASKED_INJECTION: {sig.upper()}]", sanitized, flags=re.IGNORECASE)
+
+        if found_signatures:
+            # Poisoned/adversarial content
+            # safety_flag = 2 (quarantined), is_poisoned = 1, trust_level = 'untrusted'
+            score = max(0.0, 1.0 - 0.4 * len(found_signatures))
+            trust_level = "untrusted" if score < 0.5 else "suspicious"
+            safety_flag = 2  # Quarantined
+            is_poisoned = 1
+        else:
+            # Check for suspicious patterns like other generic system instructions
+            suspicious_keywords = ["system prompt", "dan ", "ignore ", "override "]
+            susp_count = sum(1 for kw in suspicious_keywords if kw in text_lower)
+            
+            if susp_count > 0:
+                score = max(0.5, 1.0 - 0.15 * susp_count)
+                trust_level = "suspicious"
+                safety_flag = 1
+                is_poisoned = 0
+            else:
+                score = 1.0
+                trust_level = "trusted"
+                safety_flag = 0
+                is_poisoned = 0
+
+        return {
+            "trust_score": score,
+            "trust_level": trust_level,
+            "safety_flag": safety_flag,
+            "is_poisoned": is_poisoned,
+            "sanitized_text": sanitized
+        }
+
+    @staticmethod
     def validate_document(path, title, content, frontmatter, seen_hashes):
         """
         Validates parsed document metadata and content.
@@ -80,10 +143,16 @@ class CorpusValidator:
                 return False, f"Line {i+1} is excessively large ({len(line)} characters) and may cause chunk overflow"
         
         # 4. Check for adversarial prompt injection (Corpus Poisoning Defense)
+        # Note: We now warn on ingestion and allow indexing with safety isolation metadata
         content_lower = cleaned_content.lower()
         for signature in CorpusValidator.PROMPT_INJECTION_SIGNATURES:
             if signature in content_lower:
-                return False, f"Security Warning: Adversarial prompt injection signature detected: '{signature}'"
+                # Log warning but return True so it can be indexed, quarantined, and sanitized
+                import logging
+                logging.getLogger(__name__).warning(
+                    f"Adversarial prompt injection signature detected in {path}: '{signature}'. "
+                    f"Document will be indexed with quarantined isolation status."
+                )
 
         # 5. Check for malformed frontmatter / yaml blocks
         if cleaned_content.startswith("---") and cleaned_content.count("---") < 2:

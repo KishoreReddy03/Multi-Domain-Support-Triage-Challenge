@@ -92,6 +92,13 @@ class VectorRetriever:
 
         results = []
         for c in chunks:
+            # Enforce Retrieval-Layer Quarantine: skip poisoned chunks entirely
+            is_poisoned = c.get("is_poisoned", 0)
+            trust_score = c.get("trust_score", 1.0)
+            if is_poisoned == 1 or trust_score < 0.5:
+                logger.warning(f"Quarantining poisoned chunk {c['chunk_id']} from {c['doc_path']} (score: {trust_score})")
+                continue
+
             # TF-IDF sparse L2 unit vector loaded from SQLite JSON
             c_vec = c["vector"]
             
@@ -112,10 +119,12 @@ class VectorRetriever:
                 score += 0.08
 
             if score >= score_threshold:
+                # Use sanitized text to ensure LLM never receives raw untrusted triggers
+                sanitized_txt = c.get("sanitized_text", c["text"])
                 results.append(
                     RetrievalResult(
                         chunk_id=c["chunk_id"],
-                        text=c["text"],
+                        text=sanitized_txt,
                         score=score,
                         source_url=c["doc_path"],
                         source_type=c["company"],
@@ -123,7 +132,9 @@ class VectorRetriever:
                         date=c["last_modified"],
                         metadata={
                             "title": c["title"],
-                            "raw_score": score
+                            "raw_score": score,
+                            "trust_score": trust_score,
+                            "is_poisoned": is_poisoned
                         },
                         retrieval_method="vector"
                     )

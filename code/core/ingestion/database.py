@@ -53,7 +53,58 @@ class IngestionDB:
         db_dir = os.path.join(base_dir, "data")
         os.makedirs(db_dir, exist_ok=True)
         self.db_path = os.path.join(db_dir, db_name)
+        self.embedding_version = "tfidf_v2"
+        self.chunking_version = "sliding_v2"
         self._init_db()
+        self._check_versioning()
+
+    def _check_versioning(self):
+        """
+        Validates database embedding and chunking schema versions.
+        If a version mismatch is detected, it wipes tables and triggers a self-healing rebuild
+        to avoid silent retrieval corruption from stale incompatible vectors or chunk splits.
+        """
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("""
+                    CREATE TABLE IF NOT EXISTS system_metadata (
+                        key TEXT PRIMARY KEY,
+                        value TEXT NOT NULL
+                    )
+                """)
+                conn.commit()
+
+                cursor.execute("SELECT value FROM system_metadata WHERE key = 'embedding_version'")
+                emb_row = cursor.fetchone()
+                cursor.execute("SELECT value FROM system_metadata WHERE key = 'chunking_version'")
+                chk_row = cursor.fetchone()
+
+                db_emb_ver = emb_row[0] if emb_row else None
+                db_chk_ver = chk_row[0] if chk_row else None
+
+                if db_emb_ver != self.embedding_version or db_chk_ver != self.chunking_version:
+                    import logging
+                    logging.getLogger(__name__).warning(
+                        f"Version mismatch detected! DB embedding version: {db_emb_ver} (expected: {self.embedding_version}), "
+                        f"DB chunking version: {db_chk_ver} (expected: {self.chunking_version}). Wiping database for clean rebuild."
+                    )
+                    
+                    cursor.execute("DROP TABLE IF EXISTS chunks")
+                    cursor.execute("DROP TABLE IF EXISTS documents")
+                    cursor.execute("DROP TABLE IF EXISTS vocabulary")
+                    cursor.execute("DROP TABLE IF EXISTS semantic_cache")
+                    conn.commit()
+
+                    self._init_db()
+
+                    cursor.execute("INSERT OR REPLACE INTO system_metadata (key, value) VALUES ('embedding_version', ?)", (self.embedding_version,))
+                    cursor.execute("INSERT OR REPLACE INTO system_metadata (key, value) VALUES ('chunking_version', ?)", (self.chunking_version,))
+                    conn.commit()
+                    logging.getLogger(__name__).info("Database tables cleared and version metadata successfully updated.")
+        except Exception as e:
+            import logging
+            logging.getLogger(__name__).error(f"Error checking versioning: {e}")
 
     def _get_connection(self):
         """Get database connection with WAL mode enabled for high thread concurrency and strict foreign keys."""
@@ -93,7 +144,10 @@ class IngestionDB:
                     content TEXT NOT NULL,
                     company TEXT NOT NULL,
                     last_modified TEXT,
-                    file_hash TEXT NOT NULL
+                    file_hash TEXT NOT NULL,
+                    trust_level TEXT,
+                    safety_flag INTEGER,
+                    sanitized_content TEXT
                 )
             """)
 
@@ -104,6 +158,9 @@ class IngestionDB:
                     doc_path TEXT NOT NULL,
                     text TEXT NOT NULL,
                     vector BLOB NOT NULL,
+                    trust_score REAL,
+                    is_poisoned INTEGER,
+                    sanitized_text TEXT,
                     FOREIGN KEY(doc_path) REFERENCES documents(path) ON DELETE CASCADE
                 )
             """)
@@ -114,6 +171,15 @@ class IngestionDB:
                     key_hash TEXT PRIMARY KEY,
                     value TEXT NOT NULL,
                     expiry INTEGER NOT NULL
+                )
+            """)
+
+            # Vocabulary table (trained words and idfs)
+            cursor.execute("""
+                CREATE TABLE IF NOT EXISTS vocabulary (
+                    word_id INTEGER PRIMARY KEY,
+                    word TEXT NOT NULL,
+                    idf REAL NOT NULL
                 )
             """)
 
@@ -128,27 +194,32 @@ class IngestionDB:
             
             conn.commit()
 
-    def upsert_document(self, path, title, content, company, last_modified, file_hash):
-        """Upsert a document metadata record into the SQLite registry."""
+    def upsert_document(self, path, title, content, company, last_modified, file_hash, trust_level="trusted", safety_flag=0, sanitized_content=None):
+        """Upsert a document metadata record with safety isolation parameters into the SQLite registry."""
+        if sanitized_content is None:
+            sanitized_content = content
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                INSERT INTO documents (path, title, content, company, last_modified, file_hash)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO documents (path, title, content, company, last_modified, file_hash, trust_level, safety_flag, sanitized_content)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(path) DO UPDATE SET
                     title = excluded.title,
                     content = excluded.content,
                     company = excluded.company,
                     last_modified = excluded.last_modified,
-                    file_hash = excluded.file_hash
-            """, (path, title, content, company, last_modified, file_hash))
+                    file_hash = excluded.file_hash,
+                    trust_level = excluded.trust_level,
+                    safety_flag = excluded.safety_flag,
+                    sanitized_content = excluded.sanitized_content
+            """, (path, title, content, company, last_modified, file_hash, trust_level, safety_flag, sanitized_content))
             conn.commit()
 
     def get_document(self, path):
         """Retrieve a single document record by relative path."""
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT path, title, content, company, last_modified, file_hash FROM documents WHERE path = ?", (path,))
+            cursor.execute("SELECT path, title, content, company, last_modified, file_hash, trust_level, safety_flag, sanitized_content FROM documents WHERE path = ?", (path,))
             row = cursor.fetchone()
             if row:
                 return {
@@ -157,7 +228,10 @@ class IngestionDB:
                     "content": row[2],
                     "company": row[3],
                     "last_modified": row[4],
-                    "file_hash": row[5]
+                    "file_hash": row[5],
+                    "trust_level": row[6],
+                    "safety_flag": row[7],
+                    "sanitized_content": row[8]
                 }
             return None
 
@@ -166,9 +240,9 @@ class IngestionDB:
         with self._get_connection() as conn:
             cursor = conn.cursor()
             if company:
-                cursor.execute("SELECT path, title, content, company, last_modified, file_hash FROM documents WHERE company = ?", (company,))
+                cursor.execute("SELECT path, title, content, company, last_modified, file_hash, trust_level, safety_flag, sanitized_content FROM documents WHERE company = ?", (company,))
             else:
-                cursor.execute("SELECT path, title, content, company, last_modified, file_hash FROM documents")
+                cursor.execute("SELECT path, title, content, company, last_modified, file_hash, trust_level, safety_flag, sanitized_content FROM documents")
             
             rows = cursor.fetchall()
             documents = []
@@ -179,23 +253,31 @@ class IngestionDB:
                     "content": row[2],
                     "company": row[3],
                     "last_modified": row[4],
-                    "file_hash": row[5]
+                    "file_hash": row[5],
+                    "trust_level": row[6],
+                    "safety_flag": row[7],
+                    "sanitized_content": row[8]
                 })
             return documents
 
-    def upsert_chunk(self, chunk_id, doc_path, text, vector_dict):
-        """Register or update a document chunk record with its TF-IDF vector."""
+    def upsert_chunk(self, chunk_id, doc_path, text, vector_dict, trust_score=1.0, is_poisoned=0, sanitized_text=None):
+        """Register or update a document chunk record with safety metadata and its TF-IDF vector."""
+        if sanitized_text is None:
+            sanitized_text = text
         vec_blob = serialize_sparse_vector(vector_dict)
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                INSERT INTO chunks (chunk_id, doc_path, text, vector)
-                VALUES (?, ?, ?, ?)
+                INSERT INTO chunks (chunk_id, doc_path, text, vector, trust_score, is_poisoned, sanitized_text)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chunk_id) DO UPDATE SET
                     doc_path = excluded.doc_path,
                     text = excluded.text,
-                    vector = excluded.vector
-            """, (chunk_id, doc_path, text, sqlite3.Binary(vec_blob)))
+                    vector = excluded.vector,
+                    trust_score = excluded.trust_score,
+                    is_poisoned = excluded.is_poisoned,
+                    sanitized_text = excluded.sanitized_text
+            """, (chunk_id, doc_path, text, sqlite3.Binary(vec_blob), trust_score, is_poisoned, sanitized_text))
             conn.commit()
 
     def delete_chunks_by_document(self, doc_path):
@@ -216,15 +298,28 @@ class IngestionDB:
             try:
                 # 1. Upsert document
                 cursor.execute("""
-                    INSERT INTO documents (path, title, content, company, last_modified, file_hash)
-                    VALUES (?, ?, ?, ?, ?, ?)
+                    INSERT INTO documents (path, title, content, company, last_modified, file_hash, trust_level, safety_flag, sanitized_content)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(path) DO UPDATE SET
                         title = excluded.title,
                         content = excluded.content,
                         company = excluded.company,
                         last_modified = excluded.last_modified,
-                        file_hash = excluded.file_hash
-                """, (doc["path"], doc["title"], doc["content"], doc["company"], doc["last_modified"], doc["file_hash"]))
+                        file_hash = excluded.file_hash,
+                        trust_level = excluded.trust_level,
+                        safety_flag = excluded.safety_flag,
+                        sanitized_content = excluded.sanitized_content
+                """, (
+                    doc["path"],
+                    doc["title"],
+                    doc["content"],
+                    doc["company"],
+                    doc["last_modified"],
+                    doc["file_hash"],
+                    doc.get("trust_level", "trusted"),
+                    doc.get("safety_flag", 0),
+                    doc.get("sanitized_content", doc["content"])
+                ))
                 
                 # 2. Delete existing chunks associated with this document path
                 cursor.execute("DELETE FROM chunks WHERE doc_path = ?", (doc["path"],))
@@ -232,12 +327,20 @@ class IngestionDB:
                 # 3. Insert new chunks in batch
                 if chunks:
                     chunk_data = [
-                        (c["chunk_id"], doc["path"], c["text"], sqlite3.Binary(serialize_sparse_vector(c["vector"])))
+                        (
+                            c["chunk_id"], 
+                            doc["path"], 
+                            c["text"], 
+                            sqlite3.Binary(serialize_sparse_vector(c["vector"])),
+                            c.get("trust_score", 1.0),
+                            c.get("is_poisoned", 0),
+                            c.get("sanitized_text", c["text"])
+                        )
                         for c in chunks
                     ]
                     cursor.executemany("""
-                        INSERT INTO chunks (chunk_id, doc_path, text, vector)
-                        VALUES (?, ?, ?, ?)
+                        INSERT INTO chunks (chunk_id, doc_path, text, vector, trust_score, is_poisoned, sanitized_text)
+                        VALUES (?, ?, ?, ?, ?, ?, ?)
                     """, chunk_data)
                 
                 conn.commit()
@@ -249,7 +352,7 @@ class IngestionDB:
         """Retrieve all chunk records associated with a specific document."""
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("SELECT chunk_id, doc_path, text, vector FROM chunks WHERE doc_path = ?", (doc_path,))
+            cursor.execute("SELECT chunk_id, doc_path, text, vector, trust_score, is_poisoned, sanitized_text FROM chunks WHERE doc_path = ?", (doc_path,))
             rows = cursor.fetchall()
             chunks = []
             for row in rows:
@@ -257,7 +360,10 @@ class IngestionDB:
                     "chunk_id": row[0],
                     "doc_path": row[1],
                     "text": row[2],
-                    "vector": deserialize_sparse_vector(row[3])
+                    "vector": deserialize_sparse_vector(row[3]),
+                    "trust_score": row[4],
+                    "is_poisoned": row[5],
+                    "sanitized_text": row[6]
                 })
             return chunks
 
@@ -267,14 +373,16 @@ class IngestionDB:
             cursor = conn.cursor()
             if company:
                 cursor.execute("""
-                    SELECT c.chunk_id, c.doc_path, c.text, c.vector, d.title, d.company, d.last_modified
+                    SELECT c.chunk_id, c.doc_path, c.text, c.vector, d.title, d.company, d.last_modified,
+                           c.trust_score, c.is_poisoned, c.sanitized_text
                     FROM chunks c
                     JOIN documents d ON c.doc_path = d.path
                     WHERE d.company = ?
                 """, (company,))
             else:
                 cursor.execute("""
-                    SELECT c.chunk_id, c.doc_path, c.text, c.vector, d.title, d.company, d.last_modified
+                    SELECT c.chunk_id, c.doc_path, c.text, c.vector, d.title, d.company, d.last_modified,
+                           c.trust_score, c.is_poisoned, c.sanitized_text
                     FROM chunks c
                     JOIN documents d ON c.doc_path = d.path
                 """)
@@ -289,7 +397,10 @@ class IngestionDB:
                     "vector": deserialize_sparse_vector(row[3]),
                     "title": row[4],
                     "company": row[5],
-                    "last_modified": row[6]
+                    "last_modified": row[6],
+                    "trust_score": row[7],
+                    "is_poisoned": row[8],
+                    "sanitized_text": row[9]
                 })
             return chunks
 

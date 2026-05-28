@@ -152,13 +152,19 @@ class IncrementalSyncEngine:
                         except Exception:
                             last_mod = "1970-01-01T00:00:00Z"
                     
+                    # Run safety analysis on document content
+                    safety_analysis = CorpusValidator.analyze_safety(doc_data["content"])
+
                     doc_metadata = {
                         "path": rel_path,
                         "title": doc_data["title"],
                         "content": doc_data["content"],
                         "company": company,
                         "last_modified": last_mod,
-                        "file_hash": disk_hash
+                        "file_hash": disk_hash,
+                        "trust_level": safety_analysis["trust_level"],
+                        "safety_flag": safety_analysis["safety_flag"],
+                        "sanitized_content": safety_analysis["sanitized_text"]
                     }
                     
                     # Chunk document
@@ -174,10 +180,17 @@ class IncrementalSyncEngine:
                     chunks_list = []
                     for c in chunks:
                         vec_dict = embedder.embed_text(c.text)
+                        
+                        # Analyze chunk safety specifically
+                        c_safety = CorpusValidator.analyze_safety(c.text)
+                        
                         chunks_list.append({
                             "chunk_id": c.chunk_id,
                             "text": c.text,
-                            "vector": vec_dict
+                            "vector": vec_dict,
+                            "trust_score": c_safety["trust_score"],
+                            "is_poisoned": c_safety["is_poisoned"],
+                            "sanitized_text": c_safety["sanitized_text"]
                         })
                     
                     # Atomically index document and all chunks inside a single SQLite transaction

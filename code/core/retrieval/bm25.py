@@ -63,6 +63,11 @@ class BM25Retriever:
         all_tokens_count = 0
 
         for d in documents:
+            # Enforce Retrieval-Layer Quarantine: skip untrusted or quarantined documents
+            if d.get("safety_flag", 0) == 2 or d.get("trust_level", "trusted") == "untrusted":
+                logger.warning(f"Quarantining poisoned document in BM25: {d['path']}")
+                continue
+
             body_tokens = tokenize(d["content"])
             title_tokens = tokenize(d["title"])
             file_tokens = tokenize(os.path.basename(d["path"]).replace("-", " "))
@@ -129,10 +134,11 @@ class BM25Retriever:
         # 4. Map to unified RetrievalResult objects
         results = []
         for doc, score in scored_results[:limit]:
+            sanitized_body = doc.get("sanitized_content", doc["content"])
             results.append(
                 RetrievalResult(
                     chunk_id=f"doc_{hash(doc['path'])}",
-                    text=doc["content"],
+                    text=sanitized_body,
                     score=score,
                     source_url=doc["path"],
                     source_type=doc["company"],
