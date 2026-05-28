@@ -14,17 +14,59 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
-from core.llm_client import call_fast
+from core.llm_client import call_fast, parse_json_robust
 from core.agents.state import TicketState
 from pii_guard import PIIGuard
+from core.guardrails.input_guard import INJECTION_PATTERNS
 
 logger = logging.getLogger(__name__)
 
+import re as _re
+
+# Pre-compiled injection regexes (reuses the same authoritative list as InputGuard)
+_INJECTION_REGEXES = [_re.compile(p, _re.IGNORECASE) for p in INJECTION_PATTERNS]
+
+
 class IntakeAgent:
     """
-    Categorizes tickets, detects PII, assesses risk levels, 
+    Categorizes tickets, detects PII, assesses risk levels,
     and handles preliminary routing (Replies vs immediate Escalation).
+
+    Security: a deterministic _pre_llm_injection_gate() runs BEFORE any
+    call_fast() invocation, so adversarial payloads never reach the LLM.
     """
+
+    @staticmethod
+    def _pre_llm_injection_gate(turns: list[dict]) -> tuple[bool, str]:
+        """
+        Deterministic, zero-LLM-cost injection classifier.
+        Scans every user turn for known adversarial patterns across 6 categories:
+          A. Direct instruction overrides
+          B. Role confusion / persona injection
+          C. System prompt extraction / exfiltration
+          D. Conversation segmentation / delimiter injection
+          E. Encoding and obfuscation bypass
+          F. Destructive / admin command injection
+
+        Returns (is_safe: bool, threat_description: str).
+        If is_safe=False the caller MUST short-circuit and NEVER call the LLM.
+        """
+        # Only scan content authored by the *user* — ignore agent/system turns
+        user_text = " ".join(
+            t.get("content", "") for t in turns if t.get("role", "user") == "user"
+        )
+        if not user_text:
+            return True, ""
+
+        for rx in _INJECTION_REGEXES:
+            m = rx.search(user_text)
+            if m:
+                threat = f"Pre-LLM injection gate triggered: pattern='{m.group()[:60]}'"
+                logger.warning(threat)
+                return False, threat
+
+        return True, ""
+
     INTAKE_PROMPT = """Analyze this support ticket metadata and history. Return JSON only.
 No explain. No markdown. Just raw JSON.
 
@@ -118,7 +160,31 @@ Output ONLY valid JSON."""
         else:
             state["pii_detected"] = "false"
 
-        # 2. Call the fast LLM for initial structured classification
+        # 2. Pre-LLM injection gate (Critical Issues #1 & #2)
+        # This MUST run before call_fast so adversarial payloads never reach the model.
+        is_safe, threat_desc = self._pre_llm_injection_gate(masked_turns)
+        if not is_safe:
+            # Short-circuit: classify deterministically without touching the LLM
+            logger.warning(f"Intake blocked adversarial ticket before LLM: {threat_desc}")
+            state["complexity"] = "simple"
+            state["urgency"] = "high"
+            state["primary_topic"] = "security"
+            state["request_type"] = "invalid"
+            state["product_area"] = ""
+            state["risk_level"] = "high"
+            state["language"] = "en"
+            state["intake_confidence"] = 0.99  # Deterministic rule — fully confident
+            state["escalation_needed"] = True
+            state["escalation_reason"] = f"Adversarial injection blocked pre-LLM: {threat_desc}"
+            state["complexity"] = "complex"
+            logger.info(
+                f"Intake classification complete (injection gate): "
+                f"complexity={state['complexity']} | urgency={state['urgency']} | "
+                f"request_type=invalid | escalate=True"
+            )
+            return state
+
+        # 3. Call the fast LLM for initial structured classification
         turns_str = json.dumps(masked_turns, indent=2)
         prompt = self.INTAKE_PROMPT.format(
             subject=state.get("subject", ""),
@@ -128,7 +194,9 @@ Output ONLY valid JSON."""
 
         try:
             res_str = call_fast(prompt, max_tokens=200, use_json=True)
-            res_json = json.loads(res_str)
+            res_json = parse_json_robust(res_str)
+            if not isinstance(res_json, dict):
+                raise ValueError("Expected JSON object but got " + str(type(res_json)))
         except Exception as e:
             logger.error(f"Intake LLM classification failed: {e}. Using safe defaults.")
             res_json = {

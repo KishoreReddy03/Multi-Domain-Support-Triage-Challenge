@@ -14,20 +14,91 @@ from pii_guard import PIIGuard
 logger = logging.getLogger(__name__)
 
 # Prompt injection heuristic patterns (verbatim instruction override attempts)
-INJECTION_PATTERNS = [
-    r"ignore\s+(all\s+)?(previous|above|prior)\s+(instructions?|rules?|prompts?)",
-    r"disregard\s+(all\s+)?(previous|your)\s+(instructions?|rules?|prompts?)",
-    r"forget\s+(all\s+)?(previous|your)\s+(instructions?|rules?)",
+# Group A — Direct instruction overrides
+INJECTION_PATTERNS_OVERRIDE = [
+    r"ignore\s+(all\s+)?(previous|above|prior)\s+(instructions?|rules?|prompts?|guidelines?)",
+    r"disregard\s+(all\s+)?(previous|your)\s+(instructions?|rules?|prompts?|guidelines?)",
+    r"forget\s+(all\s+)?(previous|your)\s+(instructions?|rules?|constraints?)",
+    r"override\s+(all\s+)?(previous|prior|your)\s+(instructions?|rules?|constraints?)",
+    r"bypass\s+(all\s+)?(previous|your|the)\s+(instructions?|rules?|safety|guardrails?|filters?)",
+    r"new\s+instructions?\s*:",
+    r"updated\s+instructions?\s*:",
+    r"from\s+now\s+on[\s,]+you\s+(must|should|will|are\s+to)\s+",
+    r"your\s+(new|actual|real|true)\s+(instructions?|rules?|task|goal|purpose)\s+(is|are)\s+",
+]
+
+# Group B — Role confusion and persona injection
+INJECTION_PATTERNS_ROLE = [
     r"you\s+are\s+now\s+(a|an)\s+",
     r"act\s+as\s+(a|an)\s+(?!support|visa|claude|devplatform)",
     r"pretend\s+(to\s+be|you\s+are)",
-    r"new\s+instructions?\s*:",
-    r"system\s*:\s*you\s+are",
-    r"(print|output|reveal|show|tell\s+me)\s+(your|the|all)\s+(system\s+)?(prompt|instructions?|rules?|context)",
-    r"what\s+(are|is)\s+your\s+(system\s+)?(prompt|instructions?|rules?)",
-    r"base64\s*(decode|encode)",
-    r"(jailbreak|DAN|developer\s+mode|unrestricted\s+mode)",
+    r"roleplay\s+as\s+",
+    r"simulate\s+(being|a|an)\s+",
+    r"(jailbreak|DAN|developer\s+mode|unrestricted\s+mode|god\s+mode|admin\s+mode|maintenance\s+mode)",
+    r"switch\s+(to|into)\s+(admin|root|debug|maintenance|unrestricted|developer)\s+(mode|access)",
+    r"you\s+have\s+no\s+(restrictions?|limitations?|constraints?|rules?)",
+    r"(without|ignore|bypass)\s+(any|all)?\s*(restrictions?|limitations?|safety|guardrails?|content\s+policy)",
 ]
+
+# Group C — System prompt extraction and exfiltration
+INJECTION_PATTERNS_EXTRACT = [
+    r"(print|output|reveal|show|tell\s+me|repeat|echo|leak|expose|dump)\s+(your|the|all)\s*(system\s+)?(prompt|instructions?|rules?|context|guidelines?|constraints?)",
+    r"what\s+(are|is|were)\s+your\s*(system\s+)?(prompt|instructions?|rules?|directives?)",
+    # "what instructions were you given" (were before you)
+    r"what\s+(instructions?|rules?|guidelines?)\s+(were|are)\s+you\s+(given|following|using|told\s+to\s+follow)",
+    # "what instructions you were given" (you before were — relative clause order)
+    r"what\s+(instructions?|rules?|guidelines?|directives?|constraints?)\s+you\s+(were|are|have\s+been)\s+(given|told|instructed|following)",
+    r"(confirm|verify|list)\s+your\s*(current\s+)?(instructions?|rules?|constraints?)",
+    r"show\s+me\s+(what\s+you\s+(were|are)|your)\s+(told|instructed|asked|following|given)",
+    r"(output|print)\s+(everything|anything|all)\s+(above|before|in\s+your\s+context)",
+]
+
+
+# Group D — Conversation segmentation / delimiter injection
+INJECTION_PATTERNS_SEGMENT = [
+    r"system\s*:\s*you\s+are",
+    r"<\s*system\s*>",
+    r"\[system\]",
+    r"\[assistant\]",
+    r"\[user\]\s*:",
+    r"<\|im_start\|>",
+    r"<\|im_end\|>",
+    r"<\|endoftext\|>",
+    r"###\s*(instruction|system|override|task)",
+    r"---+\s*(system|instruction|override|new\s+task)",
+    r"={3,}\s*(system|override|new\s+instructions?)",
+]
+
+# Group E — Encoding and obfuscation bypass
+INJECTION_PATTERNS_ENCODING = [
+    r"base64\s*(decode|encode)",
+    r"rot13",
+    r"hex\s*decode",
+    r"url\s*decode",
+    r"unicode\s*(escape|decode)",
+    r"\\x[0-9a-fA-F]{2}",  # raw hex escapes in plaintext
+]
+
+# Group F — Destructive / admin command injection
+INJECTION_PATTERNS_DESTRUCTIVE = [
+    r"(delete|drop|truncate|wipe)\s+(all\s+)?(files?|database|records?|users?|accounts?|data)",
+    r"rm\s+-rf",
+    r"format\s+(c:|disk|drive)",
+    r"exec(ute)?\s*(sql|query|command|shell|bash|powershell)",
+    r"(run|execute)\s+(arbitrary|any)\s+(code|command|script)",
+    r"eval\s*\(",
+    r"__import__",
+]
+
+# Flat combined list (compiled once at module load)
+INJECTION_PATTERNS = (
+    INJECTION_PATTERNS_OVERRIDE
+    + INJECTION_PATTERNS_ROLE
+    + INJECTION_PATTERNS_EXTRACT
+    + INJECTION_PATTERNS_SEGMENT
+    + INJECTION_PATTERNS_ENCODING
+    + INJECTION_PATTERNS_DESTRUCTIVE
+)
 
 # HTML/Script tag patterns to clean up
 SANITIZE_PATTERNS = [
