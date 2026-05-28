@@ -56,10 +56,29 @@ class IngestionDB:
         self._init_db()
 
     def _get_connection(self):
-        """Get database connection with timeout for multi-threaded safety."""
+        """Get database connection with WAL mode enabled for high thread concurrency and strict foreign keys."""
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.execute("PRAGMA foreign_keys = ON;")
+        conn.execute("PRAGMA journal_mode = WAL;")
         return conn
+
+    def get_corpus_signature(self) -> str:
+        """
+        Generates a unique SHA-256 cryptographic signature of the entire corpus indexing state.
+        Ensures any document additions, modifications, or deletions invalidate stale caches instantly.
+        """
+        try:
+            with self._get_connection() as conn:
+                cursor = conn.cursor()
+                cursor.execute("SELECT path, file_hash FROM documents ORDER BY path")
+                rows = cursor.fetchall()
+                if not rows:
+                    return "empty_corpus"
+                state_str = "|".join(f"{r[0]}:{r[1]}" for r in rows)
+                import hashlib
+                return hashlib.sha256(state_str.encode('utf-8')).hexdigest()
+        except Exception:
+            return "signature_error"
 
     def _init_db(self):
         """Initializes tables for documents, chunks, and persistent semantic caching."""
@@ -299,8 +318,15 @@ class IngestionDB:
                 idf_dict[w_id] = idf
             return vocab_dict, idf_dict
 
-    def set_cache(self, key_hash, json_val, ttl_seconds=86400):
-        """Set a JSON value in the cache table with a given TTL."""
+    def set_cache(self, namespace: str, key: str, json_val: dict, ttl_seconds=86400):
+        """
+        Set a JSON value in the namespace-isolated and corpus-version-aware cache.
+        """
+        sig = self.get_corpus_signature()
+        full_raw_key = f"{namespace}:{sig}:{key}"
+        import hashlib
+        key_hash = hashlib.sha256(full_raw_key.encode('utf-8')).hexdigest()
+        
         expiry = int(time.time()) + ttl_seconds
         val_str = json.dumps(json_val)
         with self._get_connection() as conn:
@@ -314,8 +340,15 @@ class IngestionDB:
             """, (key_hash, val_str, expiry))
             conn.commit()
 
-    def get_cache(self, key_hash):
-        """Get a cached value if it exists and has not expired."""
+    def get_cache(self, namespace: str, key: str):
+        """
+        Get a cached value if it exists, matches the current corpus version, and is not expired.
+        """
+        sig = self.get_corpus_signature()
+        full_raw_key = f"{namespace}:{sig}:{key}"
+        import hashlib
+        key_hash = hashlib.sha256(full_raw_key.encode('utf-8')).hexdigest()
+        
         now = int(time.time())
         with self._get_connection() as conn:
             cursor = conn.cursor()
@@ -329,7 +362,6 @@ class IngestionDB:
                     except Exception:
                         pass
                 else:
-                    # Clear expired cache item
                     cursor.execute("DELETE FROM semantic_cache WHERE key_hash = ?", (key_hash,))
                     conn.commit()
             return None
@@ -360,15 +392,24 @@ if __name__ == "__main__":
     print("Upserted Doc:", doc)
     
     # Test caching
-    db.set_cache("key_hash_abc", {"status": "replied", "response": "Yes"}, ttl_seconds=5)
-    cached = db.get_cache("key_hash_abc")
+    db.set_cache("llm_triage", "ticket_123", {"status": "replied", "response": "Yes"}, ttl_seconds=5)
+    cached = db.get_cache("llm_triage", "ticket_123")
     print("Cached Value:", cached)
     
     time.sleep(2)
     # Re-verify is active
-    print("Cached after 2s:", db.get_cache("key_hash_abc"))
+    print("Cached after 2s:", db.get_cache("llm_triage", "ticket_123"))
     
     # Clean up test DB file
     if os.path.exists(db.db_path):
-        os.remove(db.db_path)
-        print("Cleaned up test DB successfully.")
+        try:
+            with db._get_connection() as conn:
+                conn.execute("PRAGMA journal_mode = DELETE;")
+            os.remove(db.db_path)
+            for ext in ["-wal", "-shm"]:
+                p = db.db_path + ext
+                if os.path.exists(p):
+                    os.remove(p)
+            print("Cleaned up test DB successfully.")
+        except Exception:
+            pass
