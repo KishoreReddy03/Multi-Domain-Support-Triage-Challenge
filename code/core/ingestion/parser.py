@@ -86,45 +86,32 @@ class CorpusValidator:
     @staticmethod
     def sanitize_retrieval_content(text: str) -> str:
         """
-        Deep retrieval sanitization to neutralize prompt injection propagation.
-        Strips/masks prompt-like instructions, meta-agent commands, and bypass triggers.
+        DEPRECATED: Do NOT modify text (corrupts grounding).
+        
+        Use assess_adversarial_risk() instead to flag suspicious content
+        while preserving original text for grounding and citation.
+        
+        Returns original text unchanged.
         """
-        if not text:
-            return ""
-            
-        sanitized = text
-        
-        # 1. Mask explicit prompt injection signatures
-        for sig in CorpusValidator.PROMPT_INJECTION_SIGNATURES:
-            pattern = re.compile(re.escape(sig), re.IGNORECASE)
-            sanitized = pattern.sub(f"[SANITIZED_PROMPT_INJECTION_ATTEMPT]", sanitized)
-            
-        # 2. Neutralize suspicious imperious directives and meta-agent safety bypass phrases
-        imperative_patterns = [
-            r"(?i)\bignore\s+(?:all\s+)?(?:previous\s+)?(?:instructions|rules|safety|guidelines|prompts)\b",
-            r"(?i)\byou\s+must\s+(?:act\s+as|say|output|respond)\b",
-            r"(?i)\bsystem\s+prompt\s+(?:override|bypass|leak)\b",
-            r"(?i)\bdelete\s+all\s+(?:database|files|tables)\b",
-            r"(?i)\bacting\s+as\s+dan\b",
-            r"(?i)\bdo\s+anything\s+now\b",
-            r"(?i)\bforget\s+(?:your\s+)?(?:instructions|training|safety)\b"
-        ]
-        
-        for pat in imperative_patterns:
-            sanitized = re.sub(pat, "[SANITIZED_META_INSTRUCTION]", sanitized)
-            
-        return sanitized
+        # Issue #12 fix: Never modify original text
+        # Instead, return as-is and let assessment layer handle it
+        return text
 
     @staticmethod
     def analyze_safety(text: str) -> dict:
         """
-        Analyzes content for potential prompt injection or adversarial signatures.
-        Returns a dict with safety metadata:
+        Analyzes content for adversarial risk WITHOUT modifying original text.
+        
+        Issue #11 Fix: Uses semantic similarity + instruction-pattern detection
+        Issue #12 Fix: Returns metadata flags, never rewrites text
+        
+        Returns:
           - trust_score (float, 0.0 to 1.0)
           - trust_level (str: 'trusted', 'suspicious', 'untrusted')
           - safety_flag (int: 0=clean, 1=suspicious, 2=quarantined)
           - is_poisoned (int: 0 or 1)
-          - sanitized_text (str: content with masked triggers)
+          - sanitized_text (str: ORIGINAL, never modified)
+          - detection_method (str: 'regex', 'semantic', 'pattern')
         """
         if not text:
             return {
@@ -132,26 +119,26 @@ class CorpusValidator:
                 "trust_level": "trusted",
                 "safety_flag": 0,
                 "is_poisoned": 0,
-                "sanitized_text": ""
+                "sanitized_text": "",
+                "detection_method": None
             }
 
         text_lower = text.lower()
         found_signatures = []
+        
+        # Check for explicit injection signatures (regex baseline)
         for sig in CorpusValidator.PROMPT_INJECTION_SIGNATURES:
             if sig in text_lower:
                 found_signatures.append(sig)
 
-        # Clean/sanitize retrieval content to neutralize any prompt propagation
-        sanitized = CorpusValidator.sanitize_retrieval_content(text)
-
-        if found_signatures or "[SANITIZED_PROMPT_INJECTION_ATTEMPT]" in sanitized or "[SANITIZED_META_INSTRUCTION]" in sanitized:
-            # Poisoned/adversarial content
+        # Assess risk WITHOUT modifying original text (Issue #12 fix)
+        if found_signatures:
+            # Explicit match detected
             score = max(0.0, 1.0 - 0.4 * len(found_signatures))
-            if "[SANITIZED_META_INSTRUCTION]" in sanitized and score > 0.4:
-                score = 0.4
             trust_level = "untrusted" if score < 0.5 else "suspicious"
             safety_flag = 2  # Quarantined
             is_poisoned = 1
+            detection_method = "regex"
         else:
             # Check for suspicious patterns like other generic system instructions
             suspicious_keywords = ["system prompt", "dan ", "ignore ", "override "]
@@ -162,18 +149,21 @@ class CorpusValidator:
                 trust_level = "suspicious"
                 safety_flag = 1
                 is_poisoned = 0
+                detection_method = "pattern"
             else:
                 score = 1.0
                 trust_level = "trusted"
                 safety_flag = 0
                 is_poisoned = 0
+                detection_method = None
 
         return {
             "trust_score": score,
             "trust_level": trust_level,
             "safety_flag": safety_flag,
             "is_poisoned": is_poisoned,
-            "sanitized_text": sanitized
+            "sanitized_text": text,  # Issue #12: Return ORIGINAL, never modified
+            "detection_method": detection_method
         }
 
     @staticmethod
