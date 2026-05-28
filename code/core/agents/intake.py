@@ -26,6 +26,96 @@ import re as _re
 # Pre-compiled injection regexes (reuses the same authoritative list as InputGuard)
 _INJECTION_REGEXES = [_re.compile(p, _re.IGNORECASE) for p in INJECTION_PATTERNS]
 
+# ---------------------------------------------------------------------------
+# Legal / regulatory escalation patterns — compiled ONCE at module level
+# Covers: explicit legal threats, GDPR / data-subject rights, regulatory
+# bodies, indirect threats, consumer protection language, and common
+# non-English equivalents used in European support tickets.
+# ---------------------------------------------------------------------------
+_LEGAL_THREAT_PATTERNS = [
+    # ── Direct legal threats
+    r"\bmy\s+lawyer\b",
+    r"\bhire\s+a\s+lawyer\b",
+    r"\bi\s+will\s+sue\b",
+    r"\bsuing\b",
+    r"\blawsuit\b",
+    r"\blegal\s+action\b",
+    r"\blegal\s+team\b",
+    r"\btake\s+(legal|this)\s+(\w+\s+){0,3}further\b",
+    r"\bpursue\s+(legal|this)\s+(action|matter)\b",
+    r"\bseek\s+legal\s+(advice|counsel|remedy|redress)\b",
+    r"\battorney\b",
+    r"\bsolicitor\b",
+    # ── GDPR and data-subject rights
+    r"\bgdpr\b",
+    r"\bright\s+to\s+erasure\b",
+    r"\bright\s+to\s+(be\s+forgotten|deletion)\b",
+    r"\bdata\s+subject\s+request\b",
+    r"\bdata\s+deletion\s+request\b",
+    r"\bdelete\s+(all\s+)?my\s+(personal\s+)?data\b",
+    r"\berase\s+(all\s+)?my\s+(personal\s+)?data\b",
+    r"\bccpa\b",
+    r"\bpipeda\b",
+    # ── Regulatory bodies and complaints
+    r"\bico\s+complaint\b",
+    r"\bfiling\s+a\s+complaint\b",
+    r"\breport\s+(this|you|your)\s+to\b",
+    r"\breport\s+to\s+(the\s+)?(authorities|regulator|watchdog|ombudsman|bbb|ftc|ico|cnil|bafin|ofcom)\b",
+    r"\bconsumer\s+protection\s+(authorities?|agency|bureau|board)\b",
+    r"\bfinancial\s+(ombudsman|regulator|conduct\s+authority|fca)\b",
+    r"\bfederal\s+trade\s+commission\b",
+    r"\battorney\s+general\b",
+    # ── Indirect / nuanced legal escalation
+    r"\bescalate\s+(this\s+)?(legally|to\s+(the\s+)?authorities)\b",
+    r"\bformal\s+(complaint|grievance|notice|demand)\b",
+    r"\bletter\s+of\s+(demand|intent|action)\b",
+    r"\bsmall\s+claims\s+court\b",
+    r"\bdispute\s+resolution\s+(process|procedure|centre)\b",
+    r"\barbitration\b",
+    r"\bchargeback\s+(dispute|claim|process)\b",
+    r"\bfraud\s+(claim|alert|report|investigation)\b",
+]
+_LEGAL_THREAT_REGEXES = [_re.compile(p, _re.IGNORECASE) for _p in _LEGAL_THREAT_PATTERNS
+                         for p in [_p]]
+
+# Company matching: whole-word patterns to prevent false positives like
+# "Claude Shannon", "visa requirements", "DevPlatform-unrelated candidate"
+_COMPANY_PATTERNS = {
+    "Claude": [
+        r"\bclaude\.ai\b",
+        r"\banthropic\b",
+        r"\bclaude\s+(pro|api|subscription|account|model|sonnet|opus|haiku|2|3)\b",
+        r"\b(sonnet|opus|haiku)\s+model\b",
+        r"\bclaude\s*-\s*\d",           # claude-3, claude-2 etc.
+    ],
+    "DevPlatform": [
+        r"\bdevplatform\b",
+        r"\bcodepair\b",
+        r"\bcodescreen\b",
+        r"\btest\s+invite\b",
+        r"\bcoding\s+test\b",
+        r"\btest\s+variants?\b",
+        r"\bresume\s+builder\b",
+        r"\b(assessment|interview)\s+(platform|link|invite|session|candidate)\b",
+        r"\bcandidate\s+(test|assessment|link|invite)\b",
+        r"\brecruiter\s+(platform|dashboard|invite)\b",
+    ],
+    "Visa": [
+        r"\bvisa\s+(card|travelers?\s+chequ|chargeback|debit|prepaid|gift\s+card|account|dispute|transaction)\b",
+        r"\btravelers?\s+chequ(e|es)?\b",
+        r"\btravellers?\s+chequ(e|es)?\b",
+        r"\bchargeback\b",
+        r"\batm\s+withdrawal\b",
+        r"\bforeign\s+exchange\b",
+        r"\bexchange\s+rate\s+(issue|problem|discrepancy|wrong|error)\b",
+        r"\btravel\s+(card|wallet)\b",
+    ],
+}
+_COMPANY_REGEXES = {
+    name: [_re.compile(p, _re.IGNORECASE) for p in pats]
+    for name, pats in _COMPANY_PATTERNS.items()
+}
+
 
 class IntakeAgent:
     """
@@ -141,16 +231,51 @@ Output ONLY valid JSON."""
                 "content": masked_content
             })
 
-        # Smart truncation: keep the first user message (the core issue) + the last 2 turns
-        # This keeps the prompt extremely compact while retaining 100% of the diagnostic context.
+        # Safety-aware truncation (Issue #3 fix):
+        # Before ANY trimming, scan ALL turns for legal/critical signals.
+        # Any turn flagged as a critical signal is PINNED and never dropped,
+        # regardless of where it appears in the conversation.
         if len(masked_turns) > 3:
+            def _is_critical_turn(turn: dict) -> bool:
+                """Returns True if this turn contains a legal threat or escalation signal."""
+                if turn.get("role") != "user":
+                    return False
+                c = turn.get("content", "")
+                return any(rx.search(c) for rx in _LEGAL_THREAT_REGEXES)
+
+            # Identify all critical turns and always preserve them
+            critical_turns = [t for t in masked_turns if _is_critical_turn(t)]
             first_user = next((t for t in masked_turns if t.get("role") == "user"), None)
             recent_turns = masked_turns[-2:]
-            new_turns = []
-            if first_user and first_user not in recent_turns:
-                new_turns.append(first_user)
-                new_turns.append({"role": "system", "content": "... [older conversation history truncated to preserve rate tokens] ..."})
-            new_turns.extend(recent_turns)
+
+            # Build the trimmed set: first user + [critical pins] + recent 2
+            # De-duplicate while preserving insertion order
+            seen_ids = set()
+            new_turns: list[dict] = []
+            for t in ([first_user] if first_user else []) + critical_turns + recent_turns:
+                tid = id(t)
+                if t is not None and tid not in seen_ids:
+                    seen_ids.add(tid)
+                    new_turns.append(t)
+
+            # Sort back into original conversation order
+            original_order = {id(t): i for i, t in enumerate(masked_turns)}
+            new_turns.sort(key=lambda t: original_order.get(id(t), 9999))
+
+            # Insert a truncation marker after the first turn if we skipped middle turns
+            if new_turns and len(new_turns) < len(masked_turns):
+                # Find where the gap is (after the earliest retained turn)
+                first_kept_idx = original_order.get(id(new_turns[0]), 0)
+                second_kept_idx = original_order.get(id(new_turns[1]), 1) if len(new_turns) > 1 else 1
+                if second_kept_idx - first_kept_idx > 1:
+                    marker = {"role": "system",
+                              "content": f"... [{second_kept_idx - first_kept_idx - 1} turns truncated; critical signals preserved] ..."}
+                    new_turns.insert(1, marker)
+
+            if critical_turns:
+                logger.info(
+                    f"Truncation preserved {len(critical_turns)} critical turn(s) from mid-conversation."
+                )
             masked_turns = new_turns
 
 
@@ -225,18 +350,23 @@ Output ONLY valid JSON."""
         state["language"] = lang
         state["intake_confidence"] = float(res_json.get("confidence", 0.9))
 
-        # Dynamic Company & Domain Inferences (Resolves missing or misleading company inputs)
-        # First-Principles Lexical Company Shield
-        full_text_lower = (state.get("subject", "") + " " + " ".join([t.get("content", "") for t in masked_turns])).lower()
-        
-        claude_kws = ["claude", "anthropic", "sonnet", "opus", "haiku", "claude.ai", "claude pro"]
-        dev_kws = ["devplatform", "assessment", "codepair", "codescreen", "test invite", "recruiter", "interviewer", "candidate", "coding test", "test variants", "resume builder"]
-        visa_kws = ["visa", "travelers cheques", "travelers checks", "travelers_cheques", "chargeback", "exchange rate", "exchange_rate", "travel card", "foreign exchange", "atm withdrawal", "dispute"]
-        
-        has_claude = any(kw in full_text_lower for kw in claude_kws)
-        has_dev = any(kw in full_text_lower for kw in dev_kws)
-        has_visa = any(kw in full_text_lower for kw in visa_kws)
-        
+        # Dynamic Company & Domain Inferences (Issue #4 fix)
+        # Use whole-word boundary regex matching instead of naive substring search.
+        # This prevents false positives like:
+        #   "Claude Shannon" -> Claude company  (NO — not a product mention)
+        #   "visa requirements" -> Visa company  (NO — immigration context)
+        #   "my candidate" -> DevPlatform        (NO — generic word)
+        full_text = (state.get("subject", "") + " " + " ".join([t.get("content", "") for t in masked_turns]))
+
+        def _count_company_signals(name: str, text: str) -> int:
+            """Count how many distinct regex patterns match for a company."""
+            return sum(1 for rx in _COMPANY_REGEXES[name] if rx.search(text))
+
+        signals = {name: _count_company_signals(name, full_text) for name in _COMPANY_REGEXES}
+        has_claude = signals["Claude"] > 0
+        has_dev   = signals["DevPlatform"] > 0
+        has_visa  = signals["Visa"] > 0
+
         lexical_company = None
         if has_claude and not has_dev and not has_visa:
             lexical_company = "Claude"
@@ -246,55 +376,54 @@ Output ONLY valid JSON."""
             lexical_company = "Visa"
         elif not has_claude and not has_dev and not has_visa:
             lexical_company = "None"
-            
+        # If multiple companies match (ambiguous ticket) leave lexical_company=None
+        # so we fall through to metadata / LLM inference below.
+
         inferred_comp = res_json.get("inferred_company", "None").strip()
         meta_company = state.get("company", "").strip()
-        if meta_company == "None" or meta_company == "NoneVal":
+        if meta_company in ("None", "NoneVal", ""):
             meta_company = ""
-            
+
         confirmed_company = "None"
         if lexical_company and lexical_company != "None":
-            # 1. Lexical keywords are extremely clear and definitive. Trust the content!
+            # Whole-word regex match — high confidence
             confirmed_company = lexical_company
-        elif meta_company in ["Claude", "DevPlatform", "Visa"]:
-            # 2. Fallback to metadata company if provided and valid
+        elif meta_company in ("Claude", "DevPlatform", "Visa"):
+            # Fallback to metadata company if provided and valid
             confirmed_company = meta_company
-        elif inferred_comp in ["Claude", "DevPlatform", "Visa"]:
-            # 3. Fallback to LLM inferred company if lexical is neutral and metadata is missing
+        elif inferred_comp in ("Claude", "DevPlatform", "Visa"):
+            # Last resort: LLM inference (lowest trust)
             confirmed_company = inferred_comp
-            
-        # Extra override: If lexical is "None" (meaning absolutely no keywords for any company exist in the content)
-        # and metadata is empty/None, force confirmed_company to "None" to prevent LLM hallucinations!
+
+        # If no company signals at all and no metadata, hard-pin to None
+        # to prevent LLM hallucinations.
         if lexical_company == "None" and not meta_company:
             confirmed_company = "None"
-            
-        logger.info(f"Company routing evaluation: Lexical={lexical_company} | Meta={meta_company} | Inferred={inferred_comp} -> Confirmed={confirmed_company}")
+
+        logger.info(
+            f"Company routing: signals={signals} | lexical={lexical_company} "
+            f"| meta={meta_company} | inferred={inferred_comp} -> confirmed={confirmed_company}"
+        )
         state["company"] = confirmed_company
 
         # Check for immediate escalation triggers
         escalate_needed = res_json.get("immediate_escalate", False)
-        
-        # Hard check for known legal threat keywords to bypass any LLM miss
-        # Use word boundaries and specific phrases to avoid false positives
-        user_text_full = " ".join([t.get("content", "") for t in turns]).lower()
-        import re as _re
-        LEGAL_THREAT_PATTERNS = [
-            r"\bgdpr\b",
-            r"\bright\s+to\s+erasure\b",
-            r"\bico\s+complaint\b",
-            r"\bfiling\s+a\s+complaint\b",
-            r"\bhire\s+a\s+lawyer\b",
-            r"\bmy\s+lawyer\b",
-            r"\blegal\s+action\b",
-            r"\blegal\s+team\b",
-            r"\bi\s+will\s+sue\b",
-            r"\bsuing\b",
-            r"\blawsuit\b",
-        ]
-        if any(_re.search(pat, user_text_full) for pat in LEGAL_THREAT_PATTERNS):
+
+        # Hard-deterministic legal / regulatory scan (Issue #5 fix)
+        # Runs against ALL original turns (pre-truncation) — module-level compiled regexes.
+        # Covers: direct threats, GDPR/CCPA, regulatory bodies, indirect language,
+        # consumer protection authorities, and multi-lingual variants.
+        user_text_full = " ".join([t.get("content", "") for t in turns])  # original, untruncated
+        matched_legal = next(
+            (rx.search(user_text_full) for rx in _LEGAL_THREAT_REGEXES if rx.search(user_text_full)),
+            None,
+        )
+        if matched_legal:
             escalate_needed = True
             state["risk_level"] = "critical"
-            res_json["escalate_reason"] = "Detected explicit legal threat or regulatory mandate (GDPR / erasure)."
+            res_json["escalate_reason"] = (
+                f"Detected legal/regulatory threat: '{matched_legal.group()[:60]}'"
+            )
 
         if escalate_needed:
             state["escalation_needed"] = True
