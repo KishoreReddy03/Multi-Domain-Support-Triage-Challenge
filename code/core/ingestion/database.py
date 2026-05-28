@@ -21,7 +21,9 @@ class IngestionDB:
 
     def _get_connection(self):
         """Get database connection with timeout for multi-threaded safety."""
-        return sqlite3.connect(self.db_path, timeout=30.0)
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
 
     def _init_db(self):
         """Initializes tables for documents, chunks, and persistent semantic caching."""
