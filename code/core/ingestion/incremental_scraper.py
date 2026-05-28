@@ -116,17 +116,16 @@ class IncrementalSyncEngine:
                     company = self._infer_company(rel_path)
                     last_mod = doc_data["frontmatter"].get("last_updated_iso", "2026-05-25T00:00:00Z")
                     
-                    # 1. Upsert document
-                    self.db.upsert_document(
-                        path=rel_path,
-                        title=doc_data["title"],
-                        content=doc_data["content"],
-                        company=company,
-                        last_modified=last_mod,
-                        file_hash=disk_hash
-                    )
+                    doc_metadata = {
+                        "path": rel_path,
+                        "title": doc_data["title"],
+                        "content": doc_data["content"],
+                        "company": company,
+                        "last_modified": last_mod,
+                        "file_hash": disk_hash
+                    }
                     
-                    # 2. Chunk document
+                    # Chunk document
                     chunks = chunker.chunk_document({
                         "path": rel_path,
                         "title": doc_data["title"],
@@ -135,13 +134,18 @@ class IncrementalSyncEngine:
                         "last_modified": last_mod
                     })
                     
-                    # 3. Clear old chunks for this path to keep SQLite neat
-                    self.db.delete_chunks_by_document(rel_path)
-                    
-                    # 4. Embed and upsert chunks
+                    # Compute embeddings BEFORE starting the DB transaction to minimize write-lock time
+                    chunks_list = []
                     for c in chunks:
                         vec_dict = embedder.embed_text(c.text)
-                        self.db.upsert_chunk(c.chunk_id, rel_path, c.text, vec_dict)
+                        chunks_list.append({
+                            "chunk_id": c.chunk_id,
+                            "text": c.text,
+                            "vector": vec_dict
+                        })
+                    
+                    # Atomically index document and all chunks inside a single SQLite transaction
+                    self.db.index_document_transactional(doc_metadata, chunks_list)
                     
                     if is_new:
                         added_count += 1

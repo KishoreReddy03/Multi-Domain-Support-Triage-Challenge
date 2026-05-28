@@ -148,6 +148,46 @@ class IngestionDB:
             cursor.execute("DELETE FROM chunks WHERE doc_path = ?", (doc_path,))
             conn.commit()
 
+    def index_document_transactional(self, doc, chunks):
+        """
+        Atomically indexes a document metadata record, deletes its old chunks,
+        and registers its new chunks inside a single SQLite transaction.
+        Guarantees RAG consistency on failure.
+        """
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            try:
+                # 1. Upsert document
+                cursor.execute("""
+                    INSERT INTO documents (path, title, content, company, last_modified, file_hash)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET
+                        title = excluded.title,
+                        content = excluded.content,
+                        company = excluded.company,
+                        last_modified = excluded.last_modified,
+                        file_hash = excluded.file_hash
+                """, (doc["path"], doc["title"], doc["content"], doc["company"], doc["last_modified"], doc["file_hash"]))
+                
+                # 2. Delete existing chunks associated with this document path
+                cursor.execute("DELETE FROM chunks WHERE doc_path = ?", (doc["path"],))
+                
+                # 3. Insert new chunks in batch
+                if chunks:
+                    chunk_data = [
+                        (c["chunk_id"], doc["path"], c["text"], json.dumps(c["vector"]))
+                        for c in chunks
+                    ]
+                    cursor.executemany("""
+                        INSERT INTO chunks (chunk_id, doc_path, text, vector)
+                        VALUES (?, ?, ?, ?)
+                    """, chunk_data)
+                
+                conn.commit()
+            except Exception as e:
+                conn.rollback()
+                raise e
+
     def get_chunks_for_document(self, doc_path):
         """Retrieve all chunk records associated with a specific document."""
         with self._get_connection() as conn:
