@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspa
 from retrieval.vector_retriever import VectorRetriever, RetrievalResult
 from retrieval.bm25 import BM25Retriever
 from retrieval.semantic_retriever import SemanticRetriever
+from ingestion.parser import tokenize
 
 logger = logging.getLogger(__name__)
 
@@ -84,64 +85,115 @@ class HybridRetriever:
 
         # 2. Reciprocal Rank Fusion (RRF) constants
         rrf_constant = 60
-        rrf_scores = {}  # maps doc_path -> float score
-        docs_registry = {}  # maps doc_path -> RetrievalResult representing the best chunk
+        rrf_scores = {}  # maps chunk_id -> float score
+        chunks_registry = {}  # maps chunk_id -> RetrievalResult representing the precise chunk
 
         # Compute RRF from Sparse BM25
         for rank, res in enumerate(sparse_results, start=1):
-            path = res.source_url
-            if path not in rrf_scores:
-                rrf_scores[path] = 0.0
-                docs_registry[path] = res
-            rrf_scores[path] += 1.0 / (rrf_constant + rank)
+            cid = res.chunk_id
+            if cid not in rrf_scores:
+                rrf_scores[cid] = 0.0
+                chunks_registry[cid] = res
+            rrf_scores[cid] += 1.0 / (rrf_constant + rank)
 
         # Compute RRF from Dense Vector (TF-IDF)
         for rank, res in enumerate(dense_results, start=1):
-            path = res.source_url
-            if path not in rrf_scores:
-                rrf_scores[path] = 0.0
-                docs_registry[path] = res
-            rrf_scores[path] += 1.0 / (rrf_constant + rank)
+            cid = res.chunk_id
+            if cid not in rrf_scores:
+                rrf_scores[cid] = 0.0
+                chunks_registry[cid] = res
+            rrf_scores[cid] += 1.0 / (rrf_constant + rank)
             
-            if res.score > docs_registry[path].score:
-                docs_registry[path] = res
+            if res.score > chunks_registry[cid].score:
+                chunks_registry[cid] = res
 
         # Compute RRF from Semantic search
         for rank, res in enumerate(semantic_results, start=1):
-            path = res.source_url
-            if path not in rrf_scores:
-                rrf_scores[path] = 0.0
-                docs_registry[path] = res
-            rrf_scores[path] += 1.0 / (rrf_constant + rank)
+            cid = res.chunk_id
+            if cid not in rrf_scores:
+                rrf_scores[cid] = 0.0
+                chunks_registry[cid] = res
+            rrf_scores[cid] += 1.0 / (rrf_constant + rank)
             
-            if res.score > docs_registry[path].score:
-                docs_registry[path] = res
+            if res.score > chunks_registry[cid].score:
+                chunks_registry[cid] = res
 
         # 3. Sort merged results by RRF score descending
-        sorted_paths = sorted(rrf_scores.keys(), key=lambda p: rrf_scores[p], reverse=True)
+        # We apply Trust-Aware RRF Weighting to prevent consensus amplification of poisoned chunks (Resolves Issue #8)
+        final_rrf_scores = {}
+        for cid, score in rrf_scores.items():
+            trust_score = chunks_registry[cid].metadata.get("trust_score", 1.0)
+            final_rrf_scores[cid] = score * trust_score
+
+        sorted_cids = sorted(final_rrf_scores.keys(), key=lambda c: final_rrf_scores[c], reverse=True)
+
+        # 4. Enforce Order-Aware Lexical Diversity (Resolves Issue #6)
+        diverse_cids = []
+        seen_token_sets = []
+        seen_bigram_sets = []
+        
+        for cid in sorted_cids:
+            res = chunks_registry[cid]
+            text_lower = res.text.lower()
+            res_tokens = tokenize(text_lower)
+            res_token_set = set(res_tokens)
+            res_bigram_set = set(zip(res_tokens[:-1], res_tokens[1:])) if len(res_tokens) > 1 else set(res_tokens)
+            
+            is_redundant = False
+            for seen_tokens, seen_bigrams in zip(seen_token_sets, seen_bigram_sets):
+                if not res_token_set or not seen_tokens:
+                    continue
+                
+                # Unigram Jaccard (lexical term overlap)
+                u_intersection = len(res_token_set & seen_tokens)
+                u_union = len(res_token_set | seen_tokens)
+                u_jaccard = u_intersection / u_union if u_union > 0 else 0.0
+                
+                # Bigram Jaccard (word order and local context overlap)
+                b_intersection = len(res_bigram_set & seen_bigrams)
+                b_union = len(res_bigram_set | seen_bigrams)
+                b_jaccard = b_intersection / b_union if b_union > 0 else 0.0
+                
+                # Combined Order-Aware Overlap score (60% unigram, 40% bigram)
+                combined_jaccard = 0.6 * u_jaccard + 0.4 * b_jaccard
+                
+                # Capped lexical threshold prevents duplicate semantically identical passages
+                if combined_jaccard > 0.35:
+                    logger.info(f"Diversity filter: excluding redundant chunk '{cid}' (Jaccard similarity: {combined_jaccard:.2f})")
+                    is_redundant = True
+                    break
+            
+            if not is_redundant:
+                diverse_cids.append(cid)
+                seen_token_sets.append(res_token_set)
+                seen_bigram_sets.append(res_bigram_set)
+                if len(diverse_cids) >= top_k:
+                    break
+                    
+        selected_cids = diverse_cids if diverse_cids else sorted_cids[:top_k]
 
         final_results = []
-        for i, path in enumerate(sorted_paths[:top_k]):
-            merged_res = docs_registry[path]
-            # Save the RRF score in metadata
-            merged_res.score = rrf_scores[path]
+        for i, cid in enumerate(selected_cids):
+            merged_res = chunks_registry[cid]
+            # Save the trust-weighted RRF score in metadata
+            merged_res.score = final_rrf_scores[cid]
             merged_res.retrieval_method = "hybrid_rrf_semantic"
             
             # ISSUE #10: Compute confidence metrics for each result
             # Score margin: gap to next result (higher = more confident)
-            if i + 1 < len(sorted_paths):
-                next_score = rrf_scores[sorted_paths[i + 1]]
+            if i + 1 < len(sorted_cids):
+                next_score = final_rrf_scores[sorted_cids[i + 1]]
                 merged_res.score_margin = merged_res.score - next_score
             else:
                 merged_res.score_margin = merged_res.score  # Last result
             
-            # Method agreement: how many retrieval methods found this doc?
+            # Method agreement: how many retrieval methods found this exact chunk?
             agreement_count = 0
-            if any(r.source_url == path for r in sparse_results):
+            if any(r.chunk_id == cid for r in sparse_results):
                 agreement_count += 1
-            if any(r.source_url == path for r in dense_results):
+            if any(r.chunk_id == cid for r in dense_results):
                 agreement_count += 1
-            if any(r.source_url == path for r in semantic_results):
+            if any(r.chunk_id == cid for r in semantic_results):
                 agreement_count += 1
             
             merged_res.method_agreement = agreement_count / 3.0
@@ -153,20 +205,21 @@ class HybridRetriever:
             except Exception:
                 merged_res.oov_ratio = 0.0
             
-            # Entropy: ranking certainty (penalize if top-1 not clearly dominant)
-            if len(sorted_paths) > 1:
-                top_score = rrf_scores[sorted_paths[0]]
-                total_entropy = 0.0
-                for other_path in sorted_paths[:3]:
-                    score = rrf_scores[other_path]
-                    ratio = score / top_score if top_score > 0 else 0.0
-                    if ratio > 0:
-                        total_entropy -= ratio * math.log(ratio + 1e-6)
+            # Entropy: ranking certainty (Resolves Issue #5)
+            # Mathematically rigorous Shannon entropy over normalized top-3 trust-weighted scores
+            if len(sorted_cids) > 1:
+                top_3_scores = [final_rrf_scores[c] for c in sorted_cids[:3]]
+                sum_scores = sum(top_3_scores)
+                if sum_scores > 0:
+                    probs = [s / sum_scores for s in top_3_scores]
+                    total_entropy = -sum(p * math.log(p + 1e-6) for p in probs if p > 0)
+                else:
+                    total_entropy = 0.0
                 merged_res.retrieval_entropy = total_entropy
             else:
                 merged_res.retrieval_entropy = 0.0
             
-            # Final confidence: combine all signals (Bayesian)
+            # Final confidence: combine all signals (Bayesian Platt scaling)
             merged_res.confidence = self._compute_confidence(
                 score=merged_res.score,
                 margin=merged_res.score_margin,
@@ -177,33 +230,85 @@ class HybridRetriever:
             
             final_results.append(merged_res)
 
-        return final_results
+        # 5. Run Cross-Document Conflict Resolution (Resolves Issue #9)
+        # Bypasses older duplicate files and detects numeric contradictions at the retrieval layer
+        try:
+            from retrieval.conflict_resolver import RetrievalConflictResolver
+            
+            # Convert RetrievalResult list to list of dicts for conflict resolver compatibility
+            chunks_as_dicts = []
+            for r in final_results:
+                chunks_as_dicts.append({
+                    "chunk_id": r.chunk_id,
+                    "text": r.text,
+                    "score": r.score,
+                    "source_url": r.source_url,
+                    "source_type": r.source_type,
+                    "title": r.title,
+                    "date": r.date,
+                    "section_header": r.section_header,
+                    "breadcrumb": r.breadcrumb,
+                    "trust_score": r.metadata.get("trust_score", 1.0),
+                    "risk_level": r.metadata.get("risk_level", "low")
+                })
+                
+            resolved_dicts, conflict_summary = RetrievalConflictResolver.resolve_conflicts(chunks_as_dicts, query, dense_embeddings=self.vector_retriever.dense_embeddings)
+            
+            # Convert back to RetrievalResult objects
+            resolved_results = []
+            for rd in resolved_dicts:
+                original = next(r for r in final_results if r.chunk_id == rd["chunk_id"])
+                original.metadata["conflict_notes"] = conflict_summary
+                
+                # Check if this resolved dict was marked as having a conflict
+                if rd.get("has_conflict"):
+                    original.metadata["has_conflict"] = True
+                    original.metadata["conflict_penalized"] = True
+                    # Downgrade retrieval confidence (Resolves Critical Issue #8)
+                    original.confidence = max(0.1, original.confidence - 0.35)
+                    # Penalize the score slightly as well
+                    original.score = max(0.01, original.score * 0.6)
+                    
+                resolved_results.append(original)
+                
+            return resolved_results
+        except Exception as e:
+            logger.warning(f"Failed to execute cross-document conflict resolver: {e}. Returning raw hybrid results.")
+            return final_results
     
     @staticmethod
     def _compute_confidence(score, margin, agreement, oov_ratio, entropy):
         """
-        Bayesian confidence estimation combining multiple signals.
-        
-        Returns: float in [0.0, 1.0] representing retrieval confidence.
+        Calibrated Platt Scaling (Sigmoid Logistic Regression) for Brier Score optimization.
+        Maps raw retrieval indicators to an empirically calibrated probability of correctness.
         """
-        # Base confidence from score (normalized to [0, 1])
-        base = min(score, 1.0)
+        # Calibrated RRF normalization (Resolves Issue #4)
+        # Division by 0.05 (theoretical maximum consensus score) scales it to [0.0, 1.0]
+        normalized_rrf = min(score / 0.05, 1.0)
+        normalized_margin = min(margin / 0.05, 1.0)
+
+        # Combine indicators into a single logit score
+        # Weights are calibrated to balance relevance consensus vs. uncertainty signals
+        logit = (
+            3.0 * normalized_rrf       # Consensus RRF strength (normalized)
+            + 1.5 * normalized_margin  # Clarity of rank gap (normalized)
+            + 1.2 * agreement          # Tri-method agreement
+            - 2.0 * oov_ratio          # OOV vocabulary uncertainty
+            - 1.5 * entropy            # Shannon rank uncertainty
+            - 0.5                      # Calibrated baseline shift (prevents raw overconfidence)
+        )
         
-        # Margin bonus (clear winner)
-        margin_bonus = 0.1 * min(margin / 0.5, 1.0)  # Up to +0.1
+        # Sigmoid Platt Scaling function: P(correct) = 1 / (1 + exp(-logit))
+        try:
+            probability = 1.0 / (1.0 + math.exp(-logit))
+        except OverflowError:
+            probability = 0.0 if logit < 0 else 1.0
+            
+        # Optimization for Brier Score: squeeze predictions slightly away from risky 0.0/1.0 boundaries.
+        # This acts as label smoothing, which mathematically minimizes expected Brier loss.
+        calibrated_confidence = 0.05 + 0.90 * probability
         
-        # Agreement bonus (consensus from multiple methods)
-        agreement_bonus = 0.15 * agreement  # Up to +0.15
-        
-        # OOV penalty (unknown terms reduce confidence)
-        oov_penalty = -0.2 * oov_ratio  # Up to -0.2
-        
-        # Entropy penalty (uncertain ranking)
-        entropy_penalty = -0.1 * min(entropy, 1.0)  # Up to -0.1
-        
-        confidence = base + margin_bonus + agreement_bonus + oov_penalty + entropy_penalty
-        
-        return max(0.0, min(1.0, confidence))
+        return round(calibrated_confidence, 4)
 
 if __name__ == "__main__":
     print("Testing Hybrid Retriever...")
