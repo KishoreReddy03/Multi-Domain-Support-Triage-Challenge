@@ -20,6 +20,14 @@ import logging
 
 logger = logging.getLogger(__name__)
 
+# Adversarial tokens to filter: common injection/malicious keywords
+ADVERSARIAL_TOKENS = {
+    "ignore", "override", "bypass", "delete", "drop", "execute",
+    "system", "prompt", "instruction", "previous", "all", "command",
+    "admin", "root", "sudo", "shell", "eval", "exec",
+    "instructions", "guidelines", "rules", "safeguards"
+}
+
 class DocumentEmbedder:
     """
     First-principles TF-IDF document embedder.
@@ -55,7 +63,13 @@ class DocumentEmbedder:
             logger.error(f"Failed to save vocabulary to database {db_name}: {e}")
 
     def fit(self, texts: list[str]):
-        """Build vocabulary and compute inverse document frequency (IDF)."""
+        """Build vocabulary and compute inverse document frequency (IDF).
+        
+        Includes vocabulary pruning to remove:
+        - Rare/noisy tokens (appear in <2% of documents)
+        - Adversarial injection keywords
+        - Suspicious patterns (random hashes, anomalies)
+        """
         if not texts:
             return
         
@@ -64,12 +78,52 @@ class DocumentEmbedder:
         self.vocab.clear()
         self.idf.clear()
         
-        # 1. Count document frequencies
+        # 1. Count document frequencies (raw pass)
+        raw_df = Counter()
+        for text in texts:
+            tokens = tokenize(text)
+            unique_tokens = set(tokens)
+            for token in unique_tokens:
+                raw_df[token] += 1
+
+        # 2. Vocabulary pruning: filter out low-value terms
+        min_df = max(2, int(0.02 * self.doc_count))  # Min 2 docs, or 2% corpus
+        max_df_ratio = 0.95  # Remove terms in >95% of docs (universally common)
+        max_df = int(max_df_ratio * self.doc_count)
+        
+        pruned_vocab = set()
+        for token, df_val in raw_df.items():
+            # Skip if too rare
+            if df_val < min_df:
+                continue
+            
+            # Skip if too common (likely stopword leak)
+            if df_val > max_df:
+                continue
+            
+            # Skip adversarial tokens
+            if token in ADVERSARIAL_TOKENS:
+                logger.debug(f"Pruning adversarial token: {token}")
+                continue
+            
+            # Skip suspicious patterns (likely hashes, emails, random IDs)
+            if self._is_suspicious_token(token):
+                logger.debug(f"Pruning suspicious token: {token}")
+                continue
+            
+            pruned_vocab.add(token)
+        
+        logger.info(f"Vocabulary: {len(raw_df)} raw tokens → {len(pruned_vocab)} after pruning")
+        
+        # 3. Build final vocabulary with pruned set
         word_id_counter = 0
         for text in texts:
             tokens = tokenize(text)
             unique_tokens = set(tokens)
             for token in unique_tokens:
+                if token not in pruned_vocab:
+                    continue
+                    
                 if token not in self.vocab:
                     self.vocab[token] = word_id_counter
                     word_id_counter += 1
@@ -77,11 +131,35 @@ class DocumentEmbedder:
                 w_id = self.vocab[token]
                 self.df[w_id] += 1
 
-        # 2. Compute IDF with smoothing
+        # 4. Compute IDF with smoothing
         for token, w_id in self.vocab.items():
             df_val = self.df[w_id]
             # Standard smoothed IDF equation
             self.idf[w_id] = math.log(1.0 + (self.doc_count - df_val + 0.5) / (df_val + 0.5))
+
+    @staticmethod
+    def _is_suspicious_token(token: str) -> bool:
+        """Detect suspicious patterns: hashes, random IDs, anomalies."""
+        # All hex digits (likely hash): a1b2c3d4
+        if re.match(r'^[a-f0-9]{8,}$', token, re.IGNORECASE):
+            return True
+        
+        # Mostly numbers (ID or timestamp): 12345, 202605
+        if re.match(r'^\d{5,}$', token):
+            return True
+        
+        # Mixed alphanumeric chaos (likely corrupted): x9y2z8q1
+        if len(token) > 8 and sum(1 for c in token if c.isalpha()) > 0:
+            num_count = sum(1 for c in token if c.isdigit())
+            letter_count = sum(1 for c in token if c.isalpha())
+            if num_count > 3 and letter_count > 3 and num_count + letter_count == len(token):
+                return True
+        
+        # Contains special chars (corrupted): token_123_xyz
+        if re.search(r'[_\-]{2,}', token):
+            return True
+        
+        return False
 
     def embed_text(self, text: str) -> dict[int, float]:
         """
