@@ -2,10 +2,11 @@
 """
 MLE Hiring Challenge — First-principles Semantic Chunker
 Intelligently segments support guides into semantically-coherent, hierarchical,
-and header-aware units instead of naive character sliding windows.
+and token-count-calibrated units, preventing character-based multilingual density skew.
 """
 
 import hashlib
+import re
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,13 +21,48 @@ class Chunk:
     section_header: str = ""
     breadcrumb: str = ""
 
+def estimate_tokens(text: str) -> int:
+    """
+    Multilingual-aware first-principles token count estimator.
+    Accurately balances space-separated words (English/European) and dense character representations (CJK).
+    """
+    if not text:
+        return 0
+        
+    tokens = text.split()
+    estimated_count = 0
+    
+    for t in tokens:
+        # Scan for CJK character codepoints
+        has_cjk = False
+        cjk_chars_count = 0
+        for char in t:
+            cp = ord(char)
+            # Ranges: CJK Unified Ideographs, Hiragana, Katakana, Hangul Jamo, Hangul Syllables
+            if (0x4E00 <= cp <= 0x9FFF) or (0x3040 <= cp <= 0x309F) or (0x30A0 <= cp <= 0x30FF) or (0x1100 <= cp <= 0x11FF) or (0xAC00 <= cp <= 0xD7AF):
+                has_cjk = True
+                cjk_chars_count += 1
+        
+        if has_cjk:
+            # CJK characters are highly dense: each CJK symbol corresponds to ~1.8 tokens
+            estimated_count += int(cjk_chars_count * 1.8) + (len(t) - cjk_chars_count)
+        else:
+            # English/European: 1 word resolves to ~1.3 tokens avg
+            estimated_count += int(len(t) * 0.28) + 1
+            
+    # Include punctuation formatting boosts
+    punctuation_count = len(re.findall(r'[,.!?\-#*>_`\[\]()]', text))
+    estimated_count += int(punctuation_count * 0.5)
+    
+    return max(1, estimated_count)
+
 class SemanticChunker:
     """
-    First-principles Hierarchical, Header-aware, and Semantic-section Chunker.
-    Preserves logical document structure (headers, procedures, warnings, and lists)
-    to eliminate noisy retrieval, semantic mixing, and policy confusion.
+    First-principles Hierarchical, Header-aware, and Token-calibrated Semantic Chunker.
+    Defines chunk limits by estimated tokens to eliminate multilingual character sizing inconsistencies.
     """
-    def __init__(self, chunk_size: int = 1200, chunk_overlap: int = 200):
+    def __init__(self, chunk_size: int = 350, chunk_overlap: int = 50):
+        # chunk_size and chunk_overlap are specified in estimated tokens (standard sweet spot)
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
 
@@ -36,14 +72,13 @@ class SemanticChunker:
 
     def chunk_document(self, doc: dict) -> list[Chunk]:
         """
-        Splits a document dict into semantically-coherent, header-aware Chunks.
+        Splits a document dict into semantically-coherent, header-aware, and token-bounded Chunks.
         
         Args:
             doc: dict containing 'path', 'title', 'content', 'company', 'last_modified'
         Returns:
             list of Chunk dataclass instances
         """
-        import re
         content = doc.get("content", "").strip()
         if not content:
             return []
@@ -106,8 +141,11 @@ class SemanticChunker:
             # Entire section content including header
             full_section_content = f"{header_text}\n{body_text}".strip() if header_text else body_text
             
+            # Estimate tokens of full section
+            total_sec_tokens = estimate_tokens(context_prefix + full_section_content)
+            
             # If the entire section fits, keep it intact to preserve absolute cohesion
-            if len(context_prefix) + len(full_section_content) <= self.chunk_size:
+            if total_sec_tokens <= self.chunk_size:
                 chunk_text = f"{context_prefix}{full_section_content}".strip()
                 if len(chunk_text) > 20:
                     chunk_id = self._generate_id(doc_path, chunk_text, chunk_idx)
@@ -132,13 +170,13 @@ class SemanticChunker:
                     if not para:
                         continue
                     
-                    # Test if adding this paragraph would exceed the chunk size
-                    current_len = len(context_prefix) + len(header_text) + len(current_chunk_body) + len(para) + 2
-                    if current_len <= self.chunk_size:
-                        if current_chunk_body:
-                            current_chunk_body += "\n\n" + para
-                        else:
-                            current_chunk_body = para
+                    # Test if adding this paragraph would exceed the chunk size (token-based)
+                    combined_body_candidate = f"{current_chunk_body}\n\n{para}" if current_chunk_body else para
+                    candidate_full_text = f"{context_prefix}{header_text}\n{combined_body_candidate}".strip()
+                    
+                    candidate_tokens = estimate_tokens(candidate_full_text)
+                    if candidate_tokens <= self.chunk_size:
+                        current_chunk_body = combined_body_candidate
                     else:
                         # Emit current chunk
                         if current_chunk_body:
@@ -157,17 +195,16 @@ class SemanticChunker:
                                 breadcrumb=breadcrumb
                             ))
                         
-                        # Handle extremely large single paragraph
-                        if len(context_prefix) + len(header_text) + len(para) > self.chunk_size:
-                            # Split by sentences
+                        # Handle extremely large single paragraph (token-based sentence splitting)
+                        para_tokens = estimate_tokens(context_prefix + header_text + para)
+                        if para_tokens > self.chunk_size:
                             sentences = re.split(r'(?<=[.!?])\s+', para)
                             sub_body = ""
                             for sent in sentences:
-                                if len(context_prefix) + len(header_text) + len(sub_body) + len(sent) <= self.chunk_size:
-                                    if sub_body:
-                                        sub_body += " " + sent
-                                    else:
-                                        sub_body = sent
+                                test_body = f"{sub_body} {sent}" if sub_body else sent
+                                test_full = f"{context_prefix}{header_text}\n{test_body}".strip()
+                                if estimate_tokens(test_full) <= self.chunk_size:
+                                    sub_body = test_body
                                 else:
                                     # Emit sub paragraph chunk
                                     if sub_body:
@@ -241,4 +278,4 @@ if __name__ == "__main__":
     chunks = chunker.chunk_document(test_doc)
     print(f"Generated {len(chunks)} chunks:")
     for i, c in enumerate(chunks):
-        print(f" Chunk {i+1} (ID: {c.chunk_id[:12]}...): Size={len(c.text)} chars | Text preview: {repr(c.text[:80])}")
+        print(f" Chunk {i+1} (ID: {c.chunk_id[:12]}...): Size={len(c.text)} chars | Est Tokens={estimate_tokens(c.text)} | Text preview: {repr(c.text[:80])}")
