@@ -14,7 +14,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))
 
 from ingestion.database import IngestionDB
-from ingestion.parser import MarkdownDocParser
+from ingestion.parser import MarkdownDocParser, CorpusValidator
 from ingestion.chunker import chunker
 from ingestion.embedder import embedder
 
@@ -80,9 +80,14 @@ class IncrementalSyncEngine:
             self.db.save_vocabulary(embedder.vocab, embedder.idf)
             logger.info(f"Embedder trained on {len(all_texts)} files. Vocabulary: {len(embedder.vocab)} terms saved to SQLite.")
 
-        # Gather currently indexed files in SQLite
+        # Gather currently indexed files in SQLite and populate seen_hashes for deduplication
         db_docs = self.db.get_all_documents()
         db_paths = {doc["path"]: doc["file_hash"] for doc in db_docs}
+        
+        seen_hashes = {}
+        for doc in db_docs:
+            chash = hashlib.sha256(doc["content"].strip().encode('utf-8')).hexdigest()
+            seen_hashes[chash] = doc["path"]
 
         added_count = 0
         updated_count = 0
@@ -113,6 +118,29 @@ class IncrementalSyncEngine:
                 
                 if needs_update:
                     doc_data = MarkdownDocParser.parse_file(abs_path)
+                    
+                    # Security-aware Corpus Validation check
+                    is_valid, reason = CorpusValidator.validate_document(
+                        rel_path,
+                        doc_data["title"],
+                        doc_data["content"],
+                        doc_data["frontmatter"],
+                        seen_hashes
+                    )
+                    if not is_valid:
+                        logger.warning(f"Corpus Validation FAILED for {rel_path}: {reason}. Skipping document.")
+                        if rel_path in db_paths:
+                            with self.db._get_connection() as conn:
+                                cursor = conn.cursor()
+                                cursor.execute("DELETE FROM documents WHERE path = ?", (rel_path,))
+                                conn.commit()
+                                deleted_count += 1
+                        continue
+                    
+                    # Track content hash for duplicate checks
+                    chash = hashlib.sha256(doc_data["content"].strip().encode('utf-8')).hexdigest()
+                    seen_hashes[chash] = rel_path
+                    
                     company = self._infer_company(rel_path)
                     # Retrieve document date from frontmatter, fall back to actual disk file modification time, or epoch if unavailable
                     last_mod = doc_data["frontmatter"].get("last_updated_iso")

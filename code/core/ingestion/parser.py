@@ -35,6 +35,62 @@ def tokenize(text):
     words = re.findall(r'[a-zA-Z0-9]+', cleaned)
     return [w for w in words if w not in STOPWORDS and len(w) > 1]
 
+class CorpusValidator:
+    """
+    Robust security-aware validator for RAG support corpus.
+    Prevents empty content, duplicate indexing, malformed YAML/markdown structures,
+    excessive chunk size blowup, and adversarial corpus poisoning.
+    """
+    
+    # Common prompt injection signatures to prevent corpus poisoning attacks
+    PROMPT_INJECTION_SIGNATURES = [
+        "ignore all previous instructions",
+        "ignore previous instructions",
+        "system prompt override",
+        "you must act as",
+        "dan mode",
+        "do anything now",
+        "assistant must say",
+        "override system instructions",
+        "ignore safety guidelines",
+        "bypass guardrails"
+    ]
+
+    @staticmethod
+    def validate_document(path, title, content, frontmatter, seen_hashes):
+        """
+        Validates parsed document metadata and content.
+        Returns (is_valid, reason)
+        """
+        # 1. Check for empty or excessively small content
+        cleaned_content = content.strip()
+        if len(cleaned_content) < 10:
+            return False, "Content is empty or too short (must be >= 10 characters)"
+            
+        # 2. Check for duplicate content (Corpus Poisoning / Bloat)
+        import hashlib
+        content_hash = hashlib.sha256(cleaned_content.encode('utf-8')).hexdigest()
+        if content_hash in seen_hashes:
+            return False, f"Duplicate document detected (matches content of {seen_hashes[content_hash]})"
+        
+        # 3. Check for extremely long lines or massive unbroken blocks (Token Blowup)
+        lines = cleaned_content.split("\n")
+        for i, line in enumerate(lines):
+            if len(line.strip()) > 10000:
+                return False, f"Line {i+1} is excessively large ({len(line)} characters) and may cause chunk overflow"
+        
+        # 4. Check for adversarial prompt injection (Corpus Poisoning Defense)
+        content_lower = cleaned_content.lower()
+        for signature in CorpusValidator.PROMPT_INJECTION_SIGNATURES:
+            if signature in content_lower:
+                return False, f"Security Warning: Adversarial prompt injection signature detected: '{signature}'"
+
+        # 5. Check for malformed frontmatter / yaml blocks
+        if cleaned_content.startswith("---") and cleaned_content.count("---") < 2:
+            return False, "Malformed YAML frontmatter: missing closing delimiter '---'"
+
+        return True, "Passed validation"
+
 class MarkdownDocParser:
     @staticmethod
     def parse_file(file_path):
