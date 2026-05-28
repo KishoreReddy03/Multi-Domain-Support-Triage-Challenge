@@ -8,6 +8,42 @@ import os
 import sqlite3
 import json
 import time
+import struct
+
+def serialize_sparse_vector(vec_dict: dict) -> bytes:
+    """
+    Serializes a sparse vector dict {word_id: weight} into a high-performance compact binary blob.
+    Format: 
+      - 4-byte header representing elements count N (uint32)
+      - N pairs of (4-byte uint32 word_id, 4-byte float weight)
+    """
+    if not vec_dict:
+        return struct.pack("<I", 0)
+    N = len(vec_dict)
+    data = bytearray(struct.pack("<I", N))
+    for w_id, weight in vec_dict.items():
+        data.extend(struct.pack("<If", int(w_id), float(weight)))
+    return bytes(data)
+
+def deserialize_sparse_vector(blob: bytes) -> dict:
+    """
+    Deserializes a binary blob back into a sparse vector dict {word_id: weight}.
+    """
+    if not blob or len(blob) < 4:
+        return {}
+    N, = struct.unpack("<I", blob[:4])
+    if N == 0:
+        return {}
+    vec_dict = {}
+    offset = 4
+    element_size = 8
+    for _ in range(N):
+        if offset + element_size > len(blob):
+            break
+        w_id, weight = struct.unpack("<If", blob[offset:offset+element_size])
+        vec_dict[w_id] = weight
+        offset += element_size
+    return vec_dict
 
 class IngestionDB:
     def __init__(self, db_name="support_corpus.db"):
@@ -48,7 +84,7 @@ class IngestionDB:
                     chunk_id TEXT PRIMARY KEY,
                     doc_path TEXT NOT NULL,
                     text TEXT NOT NULL,
-                    vector TEXT NOT NULL,
+                    vector BLOB NOT NULL,
                     FOREIGN KEY(doc_path) REFERENCES documents(path) ON DELETE CASCADE
                 )
             """)
@@ -130,7 +166,7 @@ class IngestionDB:
 
     def upsert_chunk(self, chunk_id, doc_path, text, vector_dict):
         """Register or update a document chunk record with its TF-IDF vector."""
-        vec_str = json.dumps(vector_dict)
+        vec_blob = serialize_sparse_vector(vector_dict)
         with self._get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
@@ -140,7 +176,7 @@ class IngestionDB:
                     doc_path = excluded.doc_path,
                     text = excluded.text,
                     vector = excluded.vector
-            """, (chunk_id, doc_path, text, vec_str))
+            """, (chunk_id, doc_path, text, sqlite3.Binary(vec_blob)))
             conn.commit()
 
     def delete_chunks_by_document(self, doc_path):
@@ -177,7 +213,7 @@ class IngestionDB:
                 # 3. Insert new chunks in batch
                 if chunks:
                     chunk_data = [
-                        (c["chunk_id"], doc["path"], c["text"], json.dumps(c["vector"]))
+                        (c["chunk_id"], doc["path"], c["text"], sqlite3.Binary(serialize_sparse_vector(c["vector"])))
                         for c in chunks
                     ]
                     cursor.executemany("""
@@ -202,7 +238,7 @@ class IngestionDB:
                     "chunk_id": row[0],
                     "doc_path": row[1],
                     "text": row[2],
-                    "vector": json.loads(row[3])
+                    "vector": deserialize_sparse_vector(row[3])
                 })
             return chunks
 
@@ -231,7 +267,7 @@ class IngestionDB:
                     "chunk_id": row[0],
                     "doc_path": row[1],
                     "text": row[2],
-                    "vector": json.loads(row[3]),
+                    "vector": deserialize_sparse_vector(row[3]),
                     "title": row[4],
                     "company": row[5],
                     "last_modified": row[6]

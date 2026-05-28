@@ -96,10 +96,10 @@ class VectorRetriever:
             c_vec = c["vector"]
             
             # 3. Compute Cosine Similarity Dot Product
-            # SQLite JSON parses dictionary keys as strings, so we look up str(w_id)
+            # Lookup word_id as integer (binary format) or fall back to string lookup (JSON backward compatibility)
             score = 0.0
             for w_id, q_weight in q_vec.items():
-                c_weight = c_vec.get(str(w_id), 0.0)
+                c_weight = c_vec.get(w_id, c_vec.get(str(w_id), 0.0))
                 score += q_weight * c_weight
             
             # Apply direct boost multipliers if query words appear in document title or path
