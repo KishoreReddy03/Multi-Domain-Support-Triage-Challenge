@@ -20,13 +20,7 @@ import logging
 
 logger = logging.getLogger(__name__)
 
-# Adversarial tokens to filter: common injection/malicious keywords
-ADVERSARIAL_TOKENS = {
-    "ignore", "override", "bypass", "delete", "drop", "execute",
-    "system", "prompt", "instruction", "previous", "all", "command",
-    "admin", "root", "sudo", "shell", "eval", "exec",
-    "instructions", "guidelines", "rules", "safeguards"
-}
+
 
 class DocumentEmbedder:
     """
@@ -43,7 +37,6 @@ class DocumentEmbedder:
         self.idf = {}        # maps word_id -> idf_value
         self.doc_count = 0
         self.df = Counter()   # document frequency per word
-        self.vocab_frozen = False  # NEW: Prevent vocabulary drift (Issue #8)
         self._last_oov_ratio = 0.0  # NEW: Track OOV for confidence (Issue #10)
 
     def load_from_db(self, db_name="support_corpus.db"):
@@ -82,10 +75,7 @@ class DocumentEmbedder:
         if not texts:
             return
         
-        # ISSUE #8: Check if vocabulary already fitted (prevent drift)
-        if self.vocab_frozen:
-            logger.info("Vocabulary already fitted and frozen. Skipping fit() to preserve determinism.")
-            return
+
         
         self.doc_count = len(texts)
         self.df.clear()
@@ -115,10 +105,7 @@ class DocumentEmbedder:
             if df_val > max_df:
                 continue
             
-            # Skip adversarial tokens
-            if token in ADVERSARIAL_TOKENS:
-                logger.debug(f"Pruning adversarial token: {token}")
-                continue
+
             
             # Skip suspicious patterns (likely hashes, emails, random IDs)
             if self._is_suspicious_token(token):
@@ -151,9 +138,7 @@ class DocumentEmbedder:
             # Standard smoothed IDF equation
             self.idf[w_id] = math.log(1.0 + (self.doc_count - df_val + 0.5) / (df_val + 0.5))
         
-        # ISSUE #8: Mark vocabulary as frozen (prevent drift on future calls)
-        self.vocab_frozen = True
-        logger.info(f"Vocabulary frozen with {len(self.vocab)} tokens. Determinism guaranteed.")
+        logger.info(f"Vocabulary computed with {len(self.vocab)} tokens.")
 
     @staticmethod
     def _is_suspicious_token(token: str) -> bool:
@@ -258,13 +243,6 @@ class DocumentEmbedder:
         
         norm = math.sqrt(sq_sum)
         return {w_id: val / norm for w_id, val in vector.items()}
-        sq_sum = sum(val ** 2 for val in sparse_vec.values())
-        if sq_sum > 0.0:
-            norm = math.sqrt(sq_sum)
-            for w_id in sparse_vec:
-                sparse_vec[w_id] /= norm
-
-        return sparse_vec
 
     def embed_batch(self, texts: list[str]) -> list[dict[int, float]]:
         """Embed a batch of text strings into sparse vectors."""

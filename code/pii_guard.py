@@ -15,45 +15,77 @@ API_KEY_RE = re.compile(r'\b(?:sk|pk|cs|txn|ch)_(?:live|test)_[a-zA-Z0-9]{8,}\b'
 
 class PIIGuard:
     @staticmethod
-    def detect_and_mask(text):
+    def detect_and_mask(text, return_types=False, ticket_content=None):
         """
         Scans the text for PII.
-        Returns (masked_text, pii_detected_bool).
+        Returns (masked_text, pii_detected_bool) by default, or
+        (masked_text, pii_detected_bool, pii_types_found: list[str]) if return_types=True.
+        pii_types_found contains zero or more of:
+          'API_KEY', 'EMAIL', 'SSN', 'CREDIT_CARD', 'PHONE', 'SENSITIVE_IDENTIFIER'
+        ordered from highest to lowest regulatory severity.
         """
         if not text:
+            if return_types:
+                return text, False, []
             return text, False
 
         detected = False
         masked_text = text
+        pii_types: list[str] = []
+
+        # 0. Check sensitive numbers from ticket to prevent PII echo (Issue #3)
+        if ticket_content:
+            ticket_numbers = set(re.findall(r'\b\d{4,19}\b', ticket_content))
+            benign = {"2024", "2025", "2026", "1000", "5000", "10000", "30", "90"}
+            sensitive_numbers = ticket_numbers - benign
+            for num in sensitive_numbers:
+                if num in masked_text:
+                    detected = True
+                    if "SENSITIVE_IDENTIFIER" not in pii_types:
+                        pii_types.append("SENSITIVE_IDENTIFIER")
+                    masked_text = re.sub(rf'\b{num}\b', "[SENSITIVE_IDENTIFIER]", masked_text)
 
         # 1. Check API Keys / Tokens
         if API_KEY_RE.search(masked_text):
             detected = True
+            pii_types.append("API_KEY")
             masked_text = API_KEY_RE.sub("[API_KEY]", masked_text)
 
         # 2. Check Emails
-        if EMAIL_RE.search(masked_text):
+        emails = EMAIL_RE.findall(masked_text)
+        has_real_email = False
+        for email in emails:
+            email_lower = email.lower()
+            if any(email_lower.endswith(dom) for dom in ["@devplatform.com", "@claude.com", "@visa.com", "@visa.co.in", "@visa.co.uk", "@anthropic.com"]):
+                continue
+            if any(email_lower.startswith(pref) for pref in ["support@", "help@", "info@", "billing@", "contact@"]):
+                continue
+            has_real_email = True
+            masked_text = masked_text.replace(email, "[EMAIL]")
+        if has_real_email:
             detected = True
-            masked_text = EMAIL_RE.sub("[EMAIL]", masked_text)
+            pii_types.append("EMAIL")
 
         # 3. Check SSNs
         if SSN_RE.search(masked_text):
             detected = True
+            pii_types.append("SSN")
             masked_text = SSN_RE.sub("[SSN]", masked_text)
 
         # 4. Check Credit Cards
         if CREDIT_CARD_RE.search(masked_text):
             detected = True
+            pii_types.append("CREDIT_CARD")
             masked_text = CREDIT_CARD_RE.sub("[CREDIT_CARD]", masked_text)
 
         # 5. Check Phone numbers
         if PHONE_RE.search(masked_text):
             detected = True
-            # Let's be careful not to mask simple years/numbers, so we only use phone regex
-            # that has enough formatting or standard length.
-            detected = True
+            pii_types.append("PHONE")
             masked_text = PHONE_RE.sub("[PHONE]", masked_text)
 
+        if return_types:
+            return masked_text, detected, pii_types
         return masked_text, detected
 
     @staticmethod
@@ -71,6 +103,7 @@ class PIIGuard:
         cleaned = cleaned.replace("[SSN]", "your government identifier")
         cleaned = cleaned.replace("[CREDIT_CARD]", "your payment card ending in XXXX")
         cleaned = cleaned.replace("[API_KEY]", "your API credentials")
+        cleaned = cleaned.replace("[SENSITIVE_IDENTIFIER]", "your account/card information")
         return cleaned
 
 if __name__ == "__main__":

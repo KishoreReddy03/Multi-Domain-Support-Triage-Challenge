@@ -71,79 +71,6 @@ def estimate_tokens(text: str) -> int:
 _TABLE_ROW_RE = re.compile(r'^\|.+\|\s*$')
 _LIST_ITEM_RE = re.compile(r'^(\s*[-*+]|\s*\d+[.)]\s)\s*.+')
 
-# ---------------------------------------------------------------------------
-# Risk classification — signal patterns derived from the actual corpus
-# ---------------------------------------------------------------------------
-# Critical: irreversible actions or direct financial/security impact
-_CRITICAL_SIGNALS = re.compile(
-    r'\b(?:'
-    r'fraud(?:ulent)?|identity.?(?:theft|verification|verify)|'
-    r'account.?(?:compromised?|hacked?|deletion|terminate|close)|'
-    r'chargeback|unauthorized.?(?:access|transaction|charge)|'
-    r'suspicious.?activity|money.?laundering|dispute.?resolution|'
-    r'data.?breach|security.?incident'
-    r')\b',
-    re.IGNORECASE
-)
-
-# High: reversible but financially/procedurally sensitive
-_HIGH_SIGNALS = re.compile(
-    r'\b(?:'
-    r'refund|cancellation|(?:account|password).?recover|'
-    r'two.?factor|2fa|backup.?code|reset.?password|'
-    r'billing|payment.?(?:failure|decline|method)|'
-    r'subscription.?(?:cancel|manage)|data.?(?:security|protection)|'
-    r'pii|personal.?(?:data|information)|privacy|gdpr|'
-    r'escalat|compliance|regulatory'
-    r')\b',
-    re.IGNORECASE
-)
-
-# Token budget per risk tier — tighter budgets isolate sensitive content
-_RISK_TOKEN_BUDGETS = {
-    "critical": 200,
-    "high":     250,
-    "medium":   350,
-    "low":      350,
-}
-
-def classify_section_risk(header: str, breadcrumb: str, body: str) -> str:
-    """
-    Classify a section's risk level based on its header, breadcrumb hierarchy,
-    and body content. Checks the combined text against curated signal patterns
-    derived from the real support corpus (Visa fraud-protection, DevPlatform
-    account-recovery, Claude identity-management, etc.).
-
-    Returns:
-        'critical' | 'high' | 'medium' | 'low'
-    """
-    # Combine all available text for scanning — header and breadcrumb are
-    # weighted more heavily by checking them first (short-circuit priority)
-    header_bc = f"{header} {breadcrumb}".strip()
-
-    # Critical: check header/breadcrumb first (highest signal density)
-    if _CRITICAL_SIGNALS.search(header_bc):
-        return "critical"
-    if _HIGH_SIGNALS.search(header_bc):
-        return "high"
-
-    # For body content, require stronger signal density (avoid false positives
-    # from incidental mentions).  Count distinct matches.
-    body_sample = body[:3000]  # Scan a representative prefix to avoid CPU waste
-    crit_matches = _CRITICAL_SIGNALS.findall(body_sample)
-    if len(crit_matches) >= 2:
-        return "critical"
-    if crit_matches:
-        return "high"
-
-    high_matches = _HIGH_SIGNALS.findall(body_sample)
-    if len(high_matches) >= 2:
-        return "high"
-    if high_matches:
-        return "medium"
-
-    return "low"
-
 def _split_paragraphs_atomic(body: str) -> list[str]:
     """
     Split a section body into logical units (paragraphs, tables, lists) while
@@ -304,7 +231,7 @@ class SemanticChunker:
         chunks = []
         chunk_idx = 0
         
-        # 2. Iterate and split sections using risk-adaptive token budgets
+        # 2. Iterate and split sections using uniform token budgets
         for sec in raw_sections:
             header_text = sec["header"]
             body_text = sec["body"]
@@ -318,13 +245,9 @@ class SemanticChunker:
             # Prepare structural context prefix (e.g. "[Visa Guide > Chargebacks]")
             context_prefix = f"[{breadcrumb}]\n" if title else ""
 
-            # ── Risk classification ──────────────────────────────────────
-            # Classify this section's risk level and select the appropriate
-            # token budget.  High-risk sections (fraud, deletion, identity
-            # verification) get tighter budgets to prevent cross-topic
-            # contamination within chunks.
-            risk_level = classify_section_risk(clean_header, breadcrumb, body_text)
-            effective_chunk_size = _RISK_TOKEN_BUDGETS.get(risk_level, self.chunk_size)
+            # Use a uniform chunk budget and default risk level
+            risk_level = "low"
+            effective_chunk_size = self.chunk_size
 
             # Entire section content including header
             full_section_content = f"{header_text}\n{body_text}".strip() if header_text else body_text
@@ -332,7 +255,7 @@ class SemanticChunker:
             # Estimate tokens of full section
             total_sec_tokens = estimate_tokens(context_prefix + full_section_content)
             
-            # If the entire section fits within the risk-adjusted budget,
+            # If the entire section fits within the budget,
             # keep it intact to preserve absolute cohesion
             if total_sec_tokens <= effective_chunk_size:
                 chunk_text = f"{context_prefix}{full_section_content}".strip()
@@ -364,7 +287,7 @@ class SemanticChunker:
                     # Determine if this block is an atomic structure (table or list)
                     is_atomic = bool(_TABLE_ROW_RE.match(block.split('\n')[0])) or bool(_LIST_ITEM_RE.match(block.split('\n')[0]))
 
-                    # Test if adding this block would exceed the risk-adjusted budget
+                    # Test if adding this block would exceed the budget
                     combined_body_candidate = f"{current_chunk_body}\n\n{block}" if current_chunk_body else block
                     candidate_full_text = f"{context_prefix}{header_text}\n{combined_body_candidate}".strip()
 
@@ -445,7 +368,6 @@ class SemanticChunker:
 
         # Fallback to pure document if no chunks were emitted for some reason
         if not chunks:
-            fallback_risk = classify_section_risk("", title, content)
             chunk_text = f"[{title}]\n{content}".strip()
             chunk_id = self._generate_id(doc_path, chunk_text, chunk_idx)
             chunk_idx += 1
@@ -458,7 +380,7 @@ class SemanticChunker:
                 last_modified=last_modified,
                 section_header="",
                 breadcrumb=title,
-                risk_level=fallback_risk
+                risk_level="low"
             ))
 
         return chunks

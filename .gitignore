@@ -24,3 +24,14 @@ Thumbs.db
 dist/
 build/
 *.egg-info/
+
+# Custom project files & database files to exclude
+*.db
+*.db-shm
+*.db-wal
+log.txt
+pipeline_run.log
+scratch/
+submission.zip
+support_tickets/checkpoint.json
+

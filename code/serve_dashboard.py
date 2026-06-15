@@ -57,17 +57,103 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
             self.end_headers()
             
             tickets = []
-            target_path = OUTPUT_CSV_PATH if os.path.exists(OUTPUT_CSV_PATH) else SAMPLE_CSV_PATH
+            loaded_from_checkpoint = False
+            checkpoint_path = os.path.join(WORKSPACE_ROOT, "support_tickets", "checkpoint.json")
+            
+            if os.path.exists(OUTPUT_CSV_PATH):
+                target_path = OUTPUT_CSV_PATH
+            elif os.path.exists(checkpoint_path):
+                target_path = checkpoint_path
+                loaded_from_checkpoint = True
+            else:
+                target_path = SAMPLE_CSV_PATH
             
             if os.path.exists(target_path):
                 try:
-                    with open(target_path, "r", encoding="utf-8") as f:
-                        reader = csv.DictReader(f)
-                        for idx, row in enumerate(reader):
+                    if loaded_from_checkpoint:
+                        with open(target_path, "r", encoding="utf-8") as f:
+                            raw_data = json.load(f)
+                        # raw_data is a dict mapping row_index strings to their computed fields dict
+                        for k in sorted(raw_data.keys(), key=int):
+                            row = raw_data[k]
+                            idx = int(k)
                             row["id"] = row.get("ticket_id", f"row_{idx+1}")
+                            
+                            # Extract complexity, urgency, and risk from formatted justification
+                            just = row.get("justification", "")
+                            comp = "moderate"
+                            urg = "medium"
+                            risk = "medium"
+                            import re as _re
+                            comp_match = _re.search(r"Complexity:\s*(\w+)", just)
+                            urg_match = _re.search(r"Urgency:\s*(\w+)", just)
+                            risk_match = _re.search(r"Risk:\s*(\w+)", just)
+                            if comp_match:
+                                comp = comp_match.group(1).lower()
+                            if urg_match:
+                                urg = urg_match.group(1).lower()
+                            if risk_match:
+                                risk = risk_match.group(1).lower()
+                                
+                            row["complexity"] = comp
+                            row["urgency"] = urg
+                            row["risk_level"] = risk
                             tickets.append(row)
+                    else:
+                        with open(target_path, "r", encoding="utf-8") as f:
+                            if target_path == SAMPLE_CSV_PATH:
+                                reader = csv.DictReader(f)
+                                from core.agents.state import create_initial_state
+                                from core.agents.intake import intake_agent
+                                for idx, row in enumerate(reader):
+                                    st = create_initial_state(
+                                        ticket_content=row.get("Issue", ""),
+                                        subject=row.get("Subject", ""),
+                                        company=row.get("Company", "")
+                                    )
+                                    st = intake_agent.process(st)
+                                    tickets.append({
+                                        "id": f"row_{idx+1}",
+                                        "issue": row.get("Issue", ""),
+                                        "subject": row.get("Subject", ""),
+                                        "company": st.get("company", ""),
+                                        "status": "escalated" if st.get("escalation_needed") else "replied",
+                                        "justification": f"[Complexity: {st.get('complexity')} | Urgency: {st.get('urgency')} | Risk: {st.get('risk_level')}] " + (st.get("escalation_reason") or "Pre-processing sample ticket"),
+                                        "response": "Sample reply (run main.py to generate full response)",
+                                        "actions_taken": "[]",
+                                        "confidence_score": "0.9",
+                                        "complexity": st.get("complexity", "moderate"),
+                                        "urgency": st.get("urgency", "medium"),
+                                        "risk_level": st.get("risk_level", "medium"),
+                                        "language": st.get("language", "en")
+                                    })
+                            else:
+                                reader = csv.DictReader(f)
+                                for idx, row in enumerate(reader):
+                                    row["id"] = row.get("ticket_id", f"row_{idx+1}")
+                                    
+                                    # Extract complexity, urgency, and risk from the formatted justification field
+                                    just = row.get("justification", "")
+                                    comp = "moderate"
+                                    urg = "medium"
+                                    risk = "medium"
+                                    import re as _re
+                                    comp_match = _re.search(r"Complexity:\s*(\w+)", just)
+                                    urg_match = _re.search(r"Urgency:\s*(\w+)", just)
+                                    risk_match = _re.search(r"Risk:\s*(\w+)", just)
+                                    if comp_match:
+                                        comp = comp_match.group(1).lower()
+                                    if urg_match:
+                                        urg = urg_match.group(1).lower()
+                                    if risk_match:
+                                        risk = risk_match.group(1).lower()
+                                        
+                                    row["complexity"] = comp
+                                    row["urgency"] = urg
+                                    row["risk_level"] = risk
+                                    tickets.append(row)
                 except Exception as e:
-                    logger.error(f"Failed to read CSV: {e}")
+                    logger.error(f"Failed to read tickets source: {e}")
                     
             self.wfile.write(json.dumps({
                 "source": os.path.basename(target_path),
@@ -189,7 +275,7 @@ class DashboardAPIHandler(BaseHTTPRequestHandler):
         self.send_error(404, "Endpoint Not Found")
 
 def start_server():
-    server_address = ("", PORT)
+    server_address = ("127.0.0.1", PORT)
     httpd = HTTPServer(server_address, DashboardAPIHandler)
     logger.info(f"=== MLE SUPPORT TRIAGE AGENT DASHBOARD LAUNCHED ===")
     logger.info(f"Open browser and navigate to: http://localhost:{PORT}")

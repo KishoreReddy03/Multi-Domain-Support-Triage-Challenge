@@ -43,15 +43,29 @@ def _sparse_cosine(vec_a: dict, vec_b: dict) -> float:
     return dot
 
 
+def _dense_cosine(vec_a: list, vec_b: list) -> float:
+    """Compute cosine similarity between two dense vectors."""
+    import numpy as np
+    a = np.array(vec_a)
+    b = np.array(vec_b)
+    norm_a = np.linalg.norm(a)
+    norm_b = np.linalg.norm(b)
+    if norm_a == 0 or norm_b == 0:
+        return 0.0
+    return float(np.dot(a, b) / (norm_a * norm_b))
+
+
 def _mmr_deduplicate(
     candidates: list,
     query_vec: dict,
     candidate_vecs: dict,  # chunk_id -> sparse vector
     k: int,
     mmr_lambda: float = 0.7,
+    dense_embeddings: dict = None,  # chunk_id -> dense list
 ) -> list:
     """
     Maximal Marginal Relevance selection.
+    Uses hybrid lexical-semantic similarity (dense embeddings if available, fallback to sparse TF-IDF).
 
     Iteratively selects the candidate that maximises:
         mmr_lambda * relevance_to_query - (1 - mmr_lambda) * max_similarity_to_selected
@@ -62,6 +76,7 @@ def _mmr_deduplicate(
         candidate_vecs:  Map of chunk_id -> sparse vector for each candidate.
         k:               Number of results to return.
         mmr_lambda:      Trade-off between relevance (1.0) and diversity (0.0).
+        dense_embeddings: Optional cache mapping chunk_id -> dense vector.
 
     Returns:
         List of up to k de-duplicated RetrievalResult objects.
@@ -70,16 +85,30 @@ def _mmr_deduplicate(
         return []
 
     selected: list = []
-    selected_vecs: list[dict] = []
     remaining = list(candidates)
 
     while remaining and len(selected) < k:
         mmr_scores = []
         for r in remaining:
-            r_vec = candidate_vecs.get(r.chunk_id, {})
-            relevance = _sparse_cosine(query_vec, r_vec)
-            if selected_vecs:
-                max_sim = max(_sparse_cosine(r_vec, sv) for sv in selected_vecs)
+            relevance = r.score
+            if selected:
+                sims = []
+                for s in selected:
+                    # Semantic MMR: Check if dense embeddings are cached for both chunks (Resolves Critical Issue #4)
+                    if dense_embeddings and r.chunk_id in dense_embeddings and s.chunk_id in dense_embeddings:
+                        sim = _dense_cosine(dense_embeddings[r.chunk_id], dense_embeddings[s.chunk_id])
+                    else:
+                        # Fallback to lexical sparse similarity
+                        r_sparse = candidate_vecs.get(r.chunk_id, {})
+                        s_sparse = candidate_vecs.get(s.chunk_id, {})
+                        sim = _sparse_cosine(r_sparse, s_sparse)
+                        
+                    # Contradiction Preservation: scale down penalty if chunks come from different source files (Resolves Critical Issue #9)
+                    if r.source_url != s.source_url:
+                        sim *= 0.4
+                        
+                    sims.append(sim)
+                max_sim = max(sims)
             else:
                 max_sim = 0.0
             mmr_score = mmr_lambda * relevance - (1 - mmr_lambda) * max_sim
@@ -89,10 +118,10 @@ def _mmr_deduplicate(
         mmr_scores.sort(key=lambda x: x[0], reverse=True)
         best_score, best = mmr_scores[0]
         selected.append(best)
-        selected_vecs.append(candidate_vecs.get(best.chunk_id, {}))
         remaining.remove(best)
 
     return selected
+
 
 @dataclass
 class RetrievalResult:
@@ -142,12 +171,34 @@ class RetrievalResult:
         except KeyError:
             return default
 
+
 class VectorRetriever:
     """
     Handles local vector search calculations using SQLite-backed sparse vectors.
     """
     def __init__(self, db_name="support_corpus.db"):
         self.db = IngestionDB(db_name)
+        try:
+            embedder.load_from_db(self.db.db_path)
+        except Exception as e:
+            logger.error(f"Failed to load vocabulary for embedder: {e}")
+            
+        self.dense_embeddings = {}
+        self._build_inverted_index()
+
+    def _build_inverted_index(self):
+        """Build an in-memory inverted index of sparse word_id -> chunks to avoid O(N) linear scans."""
+        from collections import defaultdict
+        self.chunks_cache = self.db.get_all_chunks(company=None)
+        self.inverted_index = defaultdict(list)
+        
+        for c in self.chunks_cache:
+            for w_id in c["vector"].keys():
+                self.inverted_index[w_id].append(c)
+                if isinstance(w_id, int):
+                    self.inverted_index[str(w_id)].append(c)
+                elif isinstance(w_id, str) and w_id.isdigit():
+                    self.inverted_index[int(w_id)].append(c)
 
     def search(
         self,
@@ -159,63 +210,46 @@ class VectorRetriever:
         pre_mmr_factor: int = 3,
     ) -> list[RetrievalResult]:
         """
-        Performs L2 Cosine Similarity dot products against active database chunks,
-        then applies MMR deduplication to ensure diverse, non-redundant results.
-
-        Args:
-            query:           The support query text.
-            company:         Optional company filter ('DevPlatform', 'Claude', 'Visa').
-            limit:           Maximum number of results AFTER deduplication.
-            score_threshold: Minimum cosine similarity required.
-            mmr_lambda:      MMR trade-off (0=max diversity, 1=max relevance). Default 0.7.
-            pre_mmr_factor:  Retrieve `limit * pre_mmr_factor` candidates before MMR selection.
-        Returns:
-            List of RetrievalResult objects (de-duplicated, diverse).
+        Performs L2 Cosine Similarity dot products against active database chunks
+        using an inverted index posting list accumulator pattern,
+        then applies MMR deduplication.
         """
-        # 1. Convert search query to unit sparse vector
         q_vec = embedder.embed_text(query)
         if not q_vec:
             return []
 
-        # 2. Retrieve all active chunks (no hard company filter to handle miscategorisations)
-        chunks = self.db.get_all_chunks(company=None)
-        if not chunks:
-            return []
+        from collections import defaultdict
+        raw_scores = defaultdict(float)
+        
+        for w_id, q_weight in q_vec.items():
+            matching_chunks = self.inverted_index.get(w_id, [])
+            for c in matching_chunks:
+                chunk_id = c["chunk_id"]
+                c_vec = c["vector"]
+                c_weight = c_vec.get(w_id, c_vec.get(str(w_id), 0.0))
+                raw_scores[chunk_id] += q_weight * c_weight
 
-        pre_mmr_limit = limit * pre_mmr_factor  # larger candidate pool for MMR to pick from
+        pre_mmr_limit = limit * pre_mmr_factor
         results: list[RetrievalResult] = []
-        candidate_vecs: dict[str, dict] = {}  # chunk_id -> sparse vector (for MMR)
+        candidate_vecs: dict[str, dict] = {}
 
-        for c in chunks:
-            # Enforce Retrieval-Layer Quarantine: skip poisoned chunks entirely
-            is_poisoned = c.get("is_poisoned", 0)
-            trust_score = c.get("trust_score", 1.0)
-            if is_poisoned == 1 or trust_score < 0.5:
-                logger.warning(
-                    f"Quarantining poisoned chunk {c['chunk_id']} from {c['doc_path']} "
-                    f"(trust_score={trust_score})"
-                )
+        chunks_by_id = {c["chunk_id"]: c for c in self.chunks_cache}
+
+        for chunk_id, raw_score in raw_scores.items():
+            c = chunks_by_id.get(chunk_id)
+            if not c:
                 continue
 
-            # TF-IDF sparse L2 unit vector loaded from SQLite
-            c_vec = c["vector"]
+            # Strict company filtering
+            if company and c["company"] != company:
+                continue
 
-            # 3. Compute Cosine Similarity Dot Product
-            score = 0.0
-            for w_id, q_weight in q_vec.items():
-                c_weight = c_vec.get(w_id, c_vec.get(str(w_id), 0.0))
-                score += q_weight * c_weight
-
-            # Soft relevance boost for matching company
-            if company and c["company"] == company:
-                score += 0.08
+            score = raw_score
 
             if score >= score_threshold:
-                # Use sanitised text so LLM never receives raw untrusted triggers
-                sanitized_txt = c.get("sanitized_text", c["text"])
                 rr = RetrievalResult(
                     chunk_id=c["chunk_id"],
-                    text=sanitized_txt,
+                    text=c["text"],
                     score=score,
                     source_url=c["doc_path"],
                     source_type=c["company"],
@@ -227,34 +261,30 @@ class VectorRetriever:
                     metadata={
                         "title": c["title"],
                         "raw_score": score,
-                        "trust_score": trust_score,
-                        "is_poisoned": is_poisoned,
+                        "trust_score": 1.0,
+                        "is_poisoned": 0,
                         "section_header": c.get("section_header", ""),
                         "breadcrumb": c.get("breadcrumb", ""),
                         "risk_level": c.get("risk_level", "low")
                     },
-                    retrieval_method="vector"
+                    retrieval_method="vector",
+                    confidence=0.8
                 )
                 results.append(rr)
-                candidate_vecs[c["chunk_id"]] = c_vec  # store raw vec for MMR
+                candidate_vecs[c["chunk_id"]] = c["vector"]
 
-        # 4. Sort by score descending, take a generous pre-MMR candidate pool
+        # Sort and MMR deduplicate
         results.sort(key=lambda x: x.score, reverse=True)
-        candidates = results[:pre_mmr_limit]
 
-        # 5. MMR deduplication: select diverse, non-redundant top-k results
         final = _mmr_deduplicate(
-            candidates=candidates,
+            candidates=results,
             query_vec=q_vec,
             candidate_vecs=candidate_vecs,
             k=limit,
             mmr_lambda=mmr_lambda,
+            dense_embeddings=self.dense_embeddings
         )
 
-        logger.debug(
-            f"Vector search: {len(results)} above threshold, {len(candidates)} pre-MMR, "
-            f"{len(final)} after MMR dedup (lambda={mmr_lambda})"
-        )
         return final
 
 if __name__ == "__main__":

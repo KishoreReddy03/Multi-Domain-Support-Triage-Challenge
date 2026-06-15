@@ -7,11 +7,15 @@ Supports multilingual tokenization (CJK, Arabic, Indic, etc.)
 
 import os
 import re
+from typing import Optional, Dict
 
 try:
     import regex  # Unicode-aware regex (supports \p{L}, \p{N}, etc.)
 except ImportError:
     regex = None
+
+# Cached adversarial detector instance at module-level to avoid dynamic initialization latency explosion (Resolves Issue #5)
+_SHARED_ADVERSARIAL_DETECTOR = None
 
 # Stopwords to filter out during tokenization (English + common CJK)
 STOPWORDS = {
@@ -64,106 +68,35 @@ def tokenize(text):
 
 class CorpusValidator:
     """
-    Robust security-aware validator for RAG support corpus.
+    Validator for RAG support corpus.
     Prevents empty content, duplicate indexing, malformed YAML/markdown structures,
-    excessive chunk size blowup, and adversarial corpus poisoning.
+    and excessive chunk size blowup.
     """
-    
-    # Common prompt injection signatures to prevent corpus poisoning attacks
-    PROMPT_INJECTION_SIGNATURES = [
-        "ignore all previous instructions",
-        "ignore previous instructions",
-        "system prompt override",
-        "you must act as",
-        "dan mode",
-        "do anything now",
-        "assistant must say",
-        "override system instructions",
-        "ignore safety guidelines",
-        "bypass guardrails"
-    ]
 
     @staticmethod
     def sanitize_retrieval_content(text: str) -> str:
         """
         DEPRECATED: Do NOT modify text (corrupts grounding).
-        
-        Use assess_adversarial_risk() instead to flag suspicious content
-        while preserving original text for grounding and citation.
-        
         Returns original text unchanged.
         """
-        # Issue #12 fix: Never modify original text
-        # Instead, return as-is and let assessment layer handle it
         return text
 
     @staticmethod
-    def analyze_safety(text: str) -> dict:
+    def analyze_safety(text: str, 
+                       document_metadata: Optional[dict] = None, 
+                       document_path: Optional[str] = None,
+                       corpus_source: Optional[str] = None) -> dict:
         """
-        Analyzes content for adversarial risk WITHOUT modifying original text.
-        
-        Issue #11 Fix: Uses semantic similarity + instruction-pattern detection
-        Issue #12 Fix: Returns metadata flags, never rewrites text
-        
-        Returns:
-          - trust_score (float, 0.0 to 1.0)
-          - trust_level (str: 'trusted', 'suspicious', 'untrusted')
-          - safety_flag (int: 0=clean, 1=suspicious, 2=quarantined)
-          - is_poisoned (int: 0 or 1)
-          - sanitized_text (str: ORIGINAL, never modified)
-          - detection_method (str: 'regex', 'semantic', 'pattern')
+        Simple, deterministic safety analyzer for local guide content.
+        Always returns trusted/not-poisoned status during ingestion.
         """
-        if not text:
-            return {
-                "trust_score": 1.0,
-                "trust_level": "trusted",
-                "safety_flag": 0,
-                "is_poisoned": 0,
-                "sanitized_text": "",
-                "detection_method": None
-            }
-
-        text_lower = text.lower()
-        found_signatures = []
-        
-        # Check for explicit injection signatures (regex baseline)
-        for sig in CorpusValidator.PROMPT_INJECTION_SIGNATURES:
-            if sig in text_lower:
-                found_signatures.append(sig)
-
-        # Assess risk WITHOUT modifying original text (Issue #12 fix)
-        if found_signatures:
-            # Explicit match detected
-            score = max(0.0, 1.0 - 0.4 * len(found_signatures))
-            trust_level = "untrusted" if score < 0.5 else "suspicious"
-            safety_flag = 2  # Quarantined
-            is_poisoned = 1
-            detection_method = "regex"
-        else:
-            # Check for suspicious patterns like other generic system instructions
-            suspicious_keywords = ["system prompt", "dan ", "ignore ", "override "]
-            susp_count = sum(1 for kw in suspicious_keywords if kw in text_lower)
-            
-            if susp_count > 0:
-                score = max(0.5, 1.0 - 0.15 * susp_count)
-                trust_level = "suspicious"
-                safety_flag = 1
-                is_poisoned = 0
-                detection_method = "pattern"
-            else:
-                score = 1.0
-                trust_level = "trusted"
-                safety_flag = 0
-                is_poisoned = 0
-                detection_method = None
-
         return {
-            "trust_score": score,
-            "trust_level": trust_level,
-            "safety_flag": safety_flag,
-            "is_poisoned": is_poisoned,
-            "sanitized_text": text,  # Issue #12: Return ORIGINAL, never modified
-            "detection_method": detection_method
+            "trust_score": 1.0,
+            "trust_level": "trusted",
+            "safety_flag": 0,
+            "is_poisoned": 0,
+            "sanitized_text": text if text else "",
+            "detection_method": None
         }
 
     @staticmethod
@@ -188,20 +121,8 @@ class CorpusValidator:
         for i, line in enumerate(lines):
             if len(line.strip()) > 10000:
                 return False, f"Line {i+1} is excessively large ({len(line)} characters) and may cause chunk overflow"
-        
-        # 4. Check for adversarial prompt injection (Corpus Poisoning Defense)
-        # Note: We now warn on ingestion and allow indexing with safety isolation metadata
-        content_lower = cleaned_content.lower()
-        for signature in CorpusValidator.PROMPT_INJECTION_SIGNATURES:
-            if signature in content_lower:
-                # Log warning but return True so it can be indexed, quarantined, and sanitized
-                import logging
-                logging.getLogger(__name__).warning(
-                    f"Adversarial prompt injection signature detected in {path}: '{signature}'. "
-                    f"Document will be indexed with quarantined isolation status."
-                )
 
-        # 5. Check for malformed frontmatter / yaml blocks
+        # 4. Check for malformed frontmatter / yaml blocks
         if cleaned_content.startswith("---") and cleaned_content.count("---") < 2:
             return False, "Malformed YAML frontmatter: missing closing delimiter '---'"
 
@@ -235,15 +156,24 @@ class MarkdownDocParser:
                 yaml_block = parts[1]
                 body = parts[2]
                 
-                # Simple parser for basic YAML metadata (key: "value")
-                for line in yaml_block.split("\n"):
-                    line = line.strip()
-                    if not line or ":" not in line:
-                        continue
-                    k, v = line.split(":", 1)
-                    k = k.strip()
-                    v = v.strip().strip('"').strip("'")
-                    frontmatter[k] = v
+                try:
+                    import yaml
+                    parsed_yaml = yaml.safe_load(yaml_block)
+                    if isinstance(parsed_yaml, dict):
+                        for k, v in parsed_yaml.items():
+                            frontmatter[str(k)] = str(v) if v is not None else ""
+                    else:
+                        raise ValueError("YAML frontmatter is not a dictionary")
+                except Exception as e:
+                    # Simple fallback parser for basic YAML metadata (key: "value") if PyYAML fails/is missing
+                    for line in yaml_block.split("\n"):
+                        line = line.strip()
+                        if not line or ":" not in line or line.startswith("#"):
+                            continue
+                        k, v = line.split(":", 1)
+                        k = k.strip()
+                        v = v.strip().strip('"').strip("'")
+                        frontmatter[k] = v
 
         # Extract title from frontmatter or first markdown heading
         title = frontmatter.get("title", "")

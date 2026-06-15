@@ -141,25 +141,25 @@ def validate():
     print(f"Columns found:  {len(actual_headers)}/{len(EXPECTED_HEADERS)}")
     
     if errors:
-        print(f"\n❌ ERRORS ({len(errors)}):")
+        print(f"\n[ERROR] ERRORS ({len(errors)}):")
         for e in errors[:20]:  # cap at 20
-            print(f"   • {e}")
+            print(f"   - {e}")
         if len(errors) > 20:
             print(f"   ... and {len(errors) - 20} more errors")
     
     if warnings:
-        print(f"\n⚠️  WARNINGS ({len(warnings)}):")
+        print(f"\n[WARN] WARNINGS ({len(warnings)}):")
         for w in warnings[:10]:  # cap at 10
-            print(f"   • {w}")
+            print(f"   - {w}")
         if len(warnings) > 10:
             print(f"   ... and {len(warnings) - 10} more warnings")
     
     if not errors:
-        print("\n✅ PASS: Output format is valid.")
+        print("\n[PASS] Output format is valid.")
         print("   Note: This validates structure only, NOT correctness.")
         print("   Your submission will also be evaluated on a hidden test set.")
     else:
-        print(f"\n❌ FAIL: {len(errors)} errors found. Fix them before submitting.")
+        print(f"\n[FAIL] {len(errors)} errors found. Fix them before submitting.")
     
     print("=" * 60)
     return len(errors) == 0

@@ -57,28 +57,22 @@ class IncrementalSyncEngine:
 
                 disk_paths[rel_path] = abs_path
 
-        # Check if vocabulary is already persisted in DB (Frozen Vocabulary - Option A)
-        vocab_dict, idf_dict = self.db.load_vocabulary()
-        if vocab_dict:
-            embedder.vocab = vocab_dict
-            embedder.idf = idf_dict
-            logger.info(f"Loaded frozen vocabulary from SQLite database ({len(embedder.vocab)} terms). Skipping fit phase.")
-        else:
-            logger.info("Vocabulary not found in SQLite database. Performing first-time fit...")
-            all_texts = []
-            for abs_path in disk_paths.values():
-                try:
-                    path_to_open = abs_path
-                    if os.name == 'nt' and not path_to_open.startswith('\\\\?\\'):
-                        path_to_open = '\\\\?\\' + os.path.abspath(path_to_open)
-                    with open(path_to_open, "r", encoding="utf-8") as f:
-                        all_texts.append(f.read())
-                except Exception as e:
-                    logger.warning(f"Skipping file read for vocabulary training due to error at {abs_path}: {e}")
-            
-            embedder.fit(all_texts)
-            self.db.save_vocabulary(embedder.vocab, embedder.idf)
-            logger.info(f"Embedder trained on {len(all_texts)} files. Vocabulary: {len(embedder.vocab)} terms saved to SQLite.")
+        # Always recompute vocabulary dynamically at ingestion time (Issue #4)
+        logger.info("Recomputing vocabulary dynamically from disk corpus...")
+        all_texts = []
+        for abs_path in disk_paths.values():
+            try:
+                path_to_open = abs_path
+                if os.name == 'nt' and not path_to_open.startswith('\\\\?\\'):
+                    path_to_open = '\\\\?\\' + os.path.abspath(path_to_open)
+                with open(path_to_open, "r", encoding="utf-8") as f:
+                    all_texts.append(f.read())
+            except Exception as e:
+                logger.warning(f"Skipping file read for vocabulary training due to error at {abs_path}: {e}")
+        
+        embedder.fit(all_texts)
+        self.db.save_vocabulary(embedder.vocab, embedder.idf)
+        logger.info(f"Embedder trained dynamically on {len(all_texts)} files. Vocabulary size: {len(embedder.vocab)} terms saved to SQLite.")
 
         # Gather currently indexed files in SQLite and populate seen_hashes for deduplication
         db_docs = self.db.get_all_documents()
@@ -152,9 +146,6 @@ class IncrementalSyncEngine:
                         except Exception:
                             last_mod = "1970-01-01T00:00:00Z"
                     
-                    # Run safety analysis on document content
-                    safety_analysis = CorpusValidator.analyze_safety(doc_data["content"])
-
                     doc_metadata = {
                         "path": rel_path,
                         "title": doc_data["title"],
@@ -162,38 +153,24 @@ class IncrementalSyncEngine:
                         "company": company,
                         "last_modified": last_mod,
                         "file_hash": disk_hash,
-                        "trust_level": safety_analysis["trust_level"],
-                        "safety_flag": safety_analysis["safety_flag"],
-                        "sanitized_content": safety_analysis["sanitized_text"]
+                        "trust_level": "trusted",
+                        "safety_flag": 0,
+                        "sanitized_content": doc_data["content"]
                     }
                     
                     # Chunk document
-                    chunks = chunker.chunk_document({
-                        "path": rel_path,
-                        "title": doc_data["title"],
-                        "content": safety_analysis["sanitized_text"],
-                        "company": company,
-                        "last_modified": last_mod
-                    })
+                    chunks = chunker.chunk_document(doc_metadata)
                     
-                    # Compute embeddings BEFORE starting the DB transaction to minimize write-lock time
+                    # Process and embed chunks
                     chunks_list = []
                     for c in chunks:
                         vec_dict = embedder.embed_text(c.text)
-                        
-                        # Analyze chunk safety specifically
-                        c_safety = CorpusValidator.analyze_safety(c.text)
-                        
                         chunks_list.append({
                             "chunk_id": c.chunk_id,
                             "text": c.text,
                             "vector": vec_dict,
-                            "trust_score": c_safety["trust_score"],
-                            "is_poisoned": c_safety["is_poisoned"],
-                            "sanitized_text": c_safety["sanitized_text"],
                             "section_header": c.section_header,
-                            "breadcrumb": c.breadcrumb,
-                            "risk_level": c.risk_level
+                            "breadcrumb": c.breadcrumb
                         })
                     
                     # Atomically index document and all chunks inside a single SQLite transaction

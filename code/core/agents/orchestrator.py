@@ -20,7 +20,6 @@ from core.agents.drafting import drafting_agent
 from core.agents.quality_gate import quality_gate_agent
 from core.agents.escalation import escalation_agent
 from core.guardrails.input_guard import get_input_guard
-from core.guardrails.output_guard import get_output_guard
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +52,7 @@ class SupportAgentOrchestrator:
             # Input Safety Guardrail (Pre-processing check)
             guard_result = get_input_guard().check(state["ticket_content"], customer_id=state["company"])
             state["ticket_content"] = guard_result.sanitized_content
-            state["pii_detected"] = "true" if guard_result.pii_detected else "false"
+            state["pii_detected"] = guard_result.pii_detected
             
             if not guard_result.is_safe:
                 state["status"] = "escalated"
@@ -64,8 +63,10 @@ class SupportAgentOrchestrator:
             # Level 0: Intake classification, PII auditing, immediate escalation check
             state = intake_agent.process(state)
             
-            # Sandboxed Escalation Bypass: Skip retrieval & drafting if immediate escalation is triggered.
-            # This locks 'status' to 'escalated' and protects the strong LLM writer from prompt injections!
+            # Level 1: RRF Hybrid Retrieval (Always run to check domain relevance and avoid unnecessary escalations)
+            state = retrieval_agent.process(state)
+            
+            # Sandboxed Escalation Bypass: Skip drafting only if immediate escalation is still active (e.g. not bypassed by empty retrieval)
             if state.get("escalation_needed", False):
                 state["status"] = "escalated"
                 actions = state.get("actions_taken", [])
@@ -81,60 +82,57 @@ class SupportAgentOrchestrator:
                     })
                 state["actions_taken"] = actions
                 state["request_type"] = "invalid" if "dan" in state["ticket_content"].lower() or "ignore" in state["ticket_content"].lower() else state.get("request_type", "product_issue")
-            else:
-                # Level 1: RRF Hybrid Retrieval
-                state = retrieval_agent.process(state)
                 
+                # Build human handoff briefing
+                state = escalation_agent.process(state)
+            else:
                 # Level 2: Response drafting & Tool call validations
                 state = drafting_agent.process(state)
             
-            # Output Safety Guardrail (Post-processing check)
-            out_result = get_output_guard().check(state.get("draft_reply", ""), retrieved_chunks=state.get("retrieved_chunks"))
-            state["draft_reply"] = out_result.modified_reply
-            if not out_result.is_safe:
-                state["status"] = "escalated"
-                state["justification"] = f"Post-processing safety violation: {'; '.join(out_result.warnings)}"
-                actions = state.get("actions_taken", [])
-                if not any(a.get("action") == "escalate_to_human" or a.get("name") == "escalate_to_human" for a in actions):
-                    actions.append({
-                        "action": "escalate_to_human",
-                        "name": "escalate_to_human",
-                        "parameters": {
-                            "priority": "high",
-                            "department": "security",
-                            "summary": f"Post-processing safety violation: {out_result.warnings[0]}"
-                        }
-                    })
-                state["actions_taken"] = actions
+                # Level 3: Grounding check (Quality Gate)
+                state = quality_gate_agent.process(state)
+                
+                # If now escalated (e.g. by quality gate or drafting tool validation)
+                if state.get("status") == "escalated" or state.get("escalation_needed"):
+                    state = escalation_agent.process(state)
 
-            # Level 3: Deterministic Verbatim Token Gate & Citation audit
-            state = quality_gate_agent.process(state)
-            
-            # Level 4: Formulate structured Markdown Human briefing if escalated
-            state = escalation_agent.process(state)
 
         except Exception as e:
             logger.error(f"Orchestrator pipeline exception on ticket: {e}. Falling back to safe escalation.")
             state["status"] = "escalated"
+            state["escalation_needed"] = True
+            state["escalation_reason"] = "Pipeline exception: API execution failed"
             state["request_type"] = "product_issue"
             state["risk_level"] = "high"
-            state["pii_detected"] = "false"
+            state["pii_detected"] = False
             state["language"] = "en"
-            state["draft_reply"] = f"# ⚠️ SYSTEM ERROR ESCALATION\n\nPipeline exception: {str(e)}"
+            state["draft_reply"] = "# ⚠️ SYSTEM ERROR ESCALATION\n\nPipeline exception: API execution failed"
             state["justification"] = "Internal processing crash."
             state["confidence_score"] = 0.5
-            state["source_documents"] = ""
+            state["source_documents"] = []
             state["actions_taken"] = [{
                 "action": "escalate_to_human",
                 "name": "escalate_to_human",
                 "parameters": {
                     "priority": "high",
                     "department": "general",
-                    "summary": f"Pipeline exception: {str(e)}"
+                    "summary": "Pipeline exception: API execution failed"
                 }
             }]
 
         # 3. Format result row compliant with validate_output.py
+        complexity = state.get("complexity", "moderate")
+        urgency = state.get("urgency", "medium")
+        risk = state.get("risk_level", "medium") or "medium"
+        
+        raw_justification = state.get("justification", "").strip()
+        if not raw_justification and state.get("status") == "escalated":
+            raw_justification = state.get("escalation_reason", "Escalation requested.")
+        if not raw_justification:
+            raw_justification = "Processed successfully."
+            
+        formatted_justification = f"[Complexity: {complexity} | Urgency: {urgency} | Risk: {risk}] {raw_justification}"
+
         return {
             "issue": state["ticket_content"],
             "subject": state["subject"],
@@ -143,19 +141,18 @@ class SupportAgentOrchestrator:
             "product_area": state.get("product_area", ""),
             "status": state["status"],
             "request_type": state["request_type"],
-            "justification": state.get("justification", "Processed successfully."),
+            "justification": formatted_justification,
             "confidence_score": state["confidence_score"],
-            "source_documents": state["source_documents"],
-            "risk_level": state.get("risk_level", "medium") or "medium",
-            "pii_detected": state.get("pii_detected", "false") or "false",
+            "source_documents": "|".join(state["source_documents"][:2]),  # up to 2 docs
+            "risk_level": risk,
+            "pii_detected": "true" if state.get("pii_detected", False) else "false",
             "language": state.get("language", "en") or "en",
             "actions_taken": json.dumps(state["actions_taken"])
         }
 
     def process_ticket_state(self, row: dict) -> dict:
         """
-        Executes the full pipeline and returns the raw TicketState dictionary
-        with all intermediate metrics, Chain-of-Thought logs, and reasoning steps.
+        Executes the full pipeline and returns the raw TicketState dictionary.
         """
         issue_raw = row.get("Issue", "").strip()
         subject = row.get("Subject", "").strip()
@@ -171,7 +168,7 @@ class SupportAgentOrchestrator:
             # 1. Input Safety Guardrail
             guard_result = get_input_guard().check(state["ticket_content"], customer_id=state["company"])
             state["ticket_content"] = guard_result.sanitized_content
-            state["pii_detected"] = "true" if guard_result.pii_detected else "false"
+            state["pii_detected"] = guard_result.pii_detected
             
             if not guard_result.is_safe:
                 state["status"] = "escalated"
@@ -182,8 +179,10 @@ class SupportAgentOrchestrator:
             # 2. Intake classification
             state = intake_agent.process(state)
             
-            # Sandboxed Escalation Bypass: Skip retrieval & drafting if immediate escalation is triggered.
-            # This locks 'status' to 'escalated' and protects the strong LLM writer from prompt injections!
+            # 3. Hybrid Retrieval (Always run to check domain relevance and avoid unnecessary escalations)
+            state = retrieval_agent.process(state)
+            
+            # Sandboxed Escalation Bypass: Skip drafting only if immediate escalation is still active (e.g. not bypassed by empty retrieval)
             if state.get("escalation_needed", False):
                 state["status"] = "escalated"
                 actions = state.get("actions_taken", [])
@@ -199,42 +198,27 @@ class SupportAgentOrchestrator:
                     })
                 state["actions_taken"] = actions
                 state["request_type"] = "invalid" if "dan" in state["ticket_content"].lower() or "ignore" in state["ticket_content"].lower() else state.get("request_type", "product_issue")
-            else:
-                # 3. Hybrid Retrieval
-                state = retrieval_agent.process(state)
                 
+                # Build human handoff briefing
+                state = escalation_agent.process(state)
+            else:
                 # 4. Response drafting
                 state = drafting_agent.process(state)
             
-            # 5. Output Safety Guardrail
-            out_result = get_output_guard().check(state.get("draft_reply", ""), retrieved_chunks=state.get("retrieved_chunks"))
-            state["draft_reply"] = out_result.modified_reply
-            if not out_result.is_safe:
-                state["status"] = "escalated"
-                state["justification"] = f"Post-processing safety violation: {'; '.join(out_result.warnings)}"
-                actions = state.get("actions_taken", [])
-                if not any(a.get("action") == "escalate_to_human" or a.get("name") == "escalate_to_human" for a in actions):
-                    actions.append({
-                        "action": "escalate_to_human",
-                        "name": "escalate_to_human",
-                        "parameters": {
-                            "priority": "high",
-                            "department": "security",
-                            "summary": f"Post-processing safety violation: {out_result.warnings[0]}"
-                        }
-                    })
-                state["actions_taken"] = actions
+                # 5. Quality Gate grounding checks
+                state = quality_gate_agent.process(state)
+                
+                # If now escalated
+                if state.get("status") == "escalated" or state.get("escalation_needed"):
+                    state = escalation_agent.process(state)
 
-            # 6. Quality Gate verbatim and token audit
-            state = quality_gate_agent.process(state)
-            
-            # 7. Escalation Agent
-            state = escalation_agent.process(state)
             
         except Exception as e:
             state["status"] = "escalated"
-            state["draft_reply"] = f"# ⚠️ SYSTEM ERROR\n\nPipeline exception: {str(e)}"
-            state["justification"] = f"Runtime pipeline error: {str(e)}"
+            state["escalation_needed"] = True
+            state["escalation_reason"] = "Pipeline exception: API execution failed"
+            state["draft_reply"] = "# ⚠️ SYSTEM ERROR\n\nPipeline exception: API execution failed"
+            state["justification"] = "Runtime pipeline error: API execution failed"
             state["confidence_score"] = 0.5
             state["actions_taken"] = [{
                 "action": "escalate_to_human",
@@ -242,7 +226,7 @@ class SupportAgentOrchestrator:
                 "parameters": {
                     "priority": "high",
                     "department": "general",
-                    "summary": f"Dashboard pipeline crash: {str(e)}"
+                    "summary": "Dashboard pipeline crash: API execution failed"
                 }
             }]
             
@@ -250,17 +234,3 @@ class SupportAgentOrchestrator:
 
 # Singleton module instance
 orchestrator = SupportAgentOrchestrator()
-
-if __name__ == "__main__":
-    # Test Orchestrator
-    print("Testing Support Agent Orchestrator...")
-    logging.basicConfig(level=logging.INFO)
-    test_row = {
-        "Company": "DevPlatform",
-        "Subject": "Test Expiration Settings Question",
-        "Issue": '[{"role": "user", "content": "I notice that people I assigned the test have not received new tests. How long do the tests stay active in the system."}]'
-    }
-    res = orchestrator.process_ticket(test_row)
-    print("\nResult Row:")
-    for k, v in res.items():
-        print(f"  {k:<18} : {repr(v)[:120]}")
